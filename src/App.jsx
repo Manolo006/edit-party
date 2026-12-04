@@ -29,6 +29,7 @@ export function App() {
   const [connected, setConnected] = useState(true);
   const [room, setRoom] = useState(null);
   const [activeLobbies, setActiveLobbies] = useState([]);
+  const [idleStatus, setIdleStatus] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [muted, setMuted] = useState(() => soundFX.muted);
   const [timecodeStr, setTimecodeStr] = useState('01:00:00:00');
@@ -58,11 +59,14 @@ export function App() {
       sessionId,
       onConnectionChange: (isOk) => setConnected(isOk),
       onLobbiesUpdate: (lobbies) => setActiveLobbies(lobbies),
+      onIdleStatusUpdate: (st) => setIdleStatus(st),
       onRoomUpdate: (nextRoom) => {
         setRoom(nextRoom);
-        setErrorMsg('');
         if (nextRoom?.code) {
+          setErrorMsg('');
           sessionStorage.setItem('editparty_active_room', nextRoom.code);
+        } else {
+          sessionStorage.removeItem('editparty_active_room');
         }
       },
       onError: (msg) => {
@@ -187,6 +191,8 @@ export function App() {
         <LobbyScreen
           room={room}
           lanIp={null}
+          idleStatus={idleStatus}
+          onAlivePing={() => clientRef.current?.recordUserActivity()}
           onSend={sendAction}
           onLeave={handleLeaveRoom}
         />

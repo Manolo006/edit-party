@@ -18,7 +18,14 @@ import {
 } from 'lucide-react';
 import { PACK_LABELS } from '../shared/categories.js';
 
-export function LobbyScreen({ room, lanIp, onSend, onLeave }) {
+function formatCountdownMmSs(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSend, onLeave }) {
   const [copied, setCopied] = useState(false);
   const [showQr, setShowQr] = useState(false);
   const [showCustomModal, setShowCustomModal] = useState(false);
@@ -97,6 +104,38 @@ export function LobbyScreen({ room, lanIp, onSend, onLeave }) {
 
   return (
     <main style={{ flex: 1, maxWidth: 980, width: '100%', margin: '0 auto', padding: '16px 14px 36px' }}>
+      {/* 15-Minute User Inactivity Warning Banner (final 90 seconds) */}
+      {idleStatus && idleStatus.userIdleMsLeft <= 90 * 1000 && (
+        <div
+          className="cine-panel enter-card"
+          style={{
+            marginBottom: 12,
+            padding: '10px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            background: 'rgba(239, 68, 68, 0.16)',
+            borderColor: 'rgba(239, 68, 68, 0.55)',
+          }}
+        >
+          <div style={{ fontSize: '0.86rem', color: '#fecaca', fontWeight: 600 }}>
+            ⚠️ Nessun segno di vita rilevato! Disconnessione automatica dalla lobby tra{' '}
+            <strong style={{ fontFamily: 'var(--font-mono)', color: '#fff' }}>
+              {Math.max(1, Math.ceil(idleStatus.userIdleMsLeft / 1000))}s
+            </strong>
+          </div>
+          <button
+            type="button"
+            onClick={() => onAlivePing?.()}
+            className="btn-cine btn-cine-primary btn-cine-sm"
+          >
+            CI SONO!
+          </button>
+        </div>
+      )}
+
       {/* Top Room Pass & Invite Banner */}
       <div className="cine-panel enter-card" style={{ marginBottom: 14 }}>
         <div className="clapper-stripes" />
@@ -177,6 +216,32 @@ export function LobbyScreen({ room, lanIp, onSend, onLeave }) {
                   </>
                 )}
               </span>
+              {idleStatus && (
+                <span
+                  title="Chiusura automatica se nessuno avvia la partita entro 30 minuti"
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '0.68rem',
+                    padding: '2px 7px',
+                    borderRadius: 999,
+                    background:
+                      idleStatus.lobbyMsLeft <= 5 * 60 * 1000
+                        ? 'rgba(239, 68, 68, 0.14)'
+                        : 'rgba(255, 255, 255, 0.04)',
+                    border: `1px solid ${
+                      idleStatus.lobbyMsLeft <= 5 * 60 * 1000
+                        ? 'rgba(239, 68, 68, 0.4)'
+                        : 'var(--border-subtle)'
+                    }`,
+                    color:
+                      idleStatus.lobbyMsLeft <= 5 * 60 * 1000
+                        ? '#fca5a5'
+                        : 'var(--text-muted)',
+                  }}
+                >
+                  ⏱️ {formatCountdownMmSs(idleStatus.lobbyMsLeft)}
+                </span>
+              )}
             </div>
           </div>
 

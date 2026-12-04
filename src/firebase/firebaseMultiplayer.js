@@ -9,7 +9,11 @@ import {
   collection,
   onSnapshot,
 } from 'firebase/firestore';
-import { GameCore } from '../shared/gameCore.js';
+import {
+  GameCore,
+  LOBBY_UNSTARTED_TIMEOUT_MS,
+  USER_LOBBY_AFK_TIMEOUT_MS,
+} from '../shared/gameCore.js';
 
 const firebaseConfig = {
   projectId: 'editparty',
@@ -30,10 +34,20 @@ function sanitizeForFirestore(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-export function formatActiveLobbySummary(rawRoom, now = Date.now()) {
+export function formatActiveLobbySummary(
+  rawRoom,
+  now = Date.now(),
+  lobbyIdleTimeoutMs = LOBBY_UNSTARTED_TIMEOUT_MS
+) {
   if (!rawRoom || !rawRoom.code) return null;
   const lastActive = rawRoom.updatedAt || rawRoom.createdAt || 0;
   if (now - lastActive > STALE_LOBBY_MS) return null;
+
+  const phase = rawRoom.phase || 'lobby';
+  const lobbyOpenedAt = rawRoom.lobbyOpenedAt || rawRoom.createdAt || lastActive;
+  if (phase === 'lobby' && now - lobbyOpenedAt >= lobbyIdleTimeoutMs) {
+    return null;
+  }
 
   const players = rawRoom.players || [];
   const humans = players.filter((p) => !p.isBot && p.connected !== false);
@@ -43,7 +57,6 @@ export function formatActiveLobbySummary(rawRoom, now = Date.now()) {
   const hostPlayer =
     players.find((p) => p.sessionId === rawRoom.hostSessionId) || humans[0];
   const maxPlayers = rawRoom.maxPlayers || 30;
-  const phase = rawRoom.phase || 'lobby';
   const isLobbyOpenSetting = rawRoom.settings?.isLobbyOpen !== false;
   const isFull = players.length >= maxPlayers;
 
@@ -80,6 +93,7 @@ export function formatActiveLobbySummary(rawRoom, now = Date.now()) {
     status,
     statusLabel,
     createdAt: rawRoom.createdAt || lastActive,
+    lobbyOpenedAt,
     updatedAt: lastActive,
   };
 }
@@ -92,6 +106,7 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
   return {
     code: sharedRoom.code,
     phase: sharedRoom.phase || 'lobby',
+    lobbyOpenedAt: sharedRoom.lobbyOpenedAt || sharedRoom.createdAt || Date.now(),
     meId: me ? me.id : null,
     isHost: sharedRoom.hostSessionId === mySessionId,
     maxPlayers: sharedRoom.maxPlayers || 30,
@@ -156,14 +171,29 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
 }
 
 export class FirebaseRoomClient {
-  constructor({ sessionId, onRoomUpdate, onLobbiesUpdate, onError, onConnectionChange }) {
+  constructor({
+    sessionId,
+    onRoomUpdate,
+    onLobbiesUpdate,
+    onIdleStatusUpdate,
+    onError,
+    onConnectionChange,
+    lobbyIdleTimeoutMs = LOBBY_UNSTARTED_TIMEOUT_MS,
+    userAfkTimeoutMs = USER_LOBBY_AFK_TIMEOUT_MS,
+  }) {
     this.sessionId = sessionId;
     this.onRoomUpdate = onRoomUpdate;
     this.onLobbiesUpdate = onLobbiesUpdate;
+    this.onIdleStatusUpdate = onIdleStatusUpdate;
     this.onError = onError;
     this.onConnectionChange = onConnectionChange;
 
+    this.lobbyIdleTimeoutMs = lobbyIdleTimeoutMs;
+    this.userAfkTimeoutMs = userAfkTimeoutMs;
+
     this.activeCode = null;
+    this.hasConfirmedJoin = false;
+    this.isDisconnecting = false;
     this.latestSharedRoom = null;
     this.typingMap = {};
     this.unsubRoom = null;
@@ -173,13 +203,20 @@ export class FirebaseRoomClient {
     this.directoryPruneTimer = null;
     this.hostHeartbeatTimer = null;
     this.joinAckTimer = null;
+    this.idleMonitorTimer = null;
     this.rawRoomsCache = new Map();
     this.processedActionIds = new Set();
+
+    this.lastUserActivityAt = Date.now();
+    this.lastMouseMoveRecordAt = 0;
+    this.lastActivityPingSentAt = 0;
 
     this.lastTypingWriteAt = {};
     this.pendingTypingTimer = {};
 
     this.hostCore = new GameCore({
+      lobbyIdleTimeoutMs: this.lobbyIdleTimeoutMs,
+      userAfkTimeoutMs: this.userAfkTimeoutMs,
       onStateChange: (sharedSnap) => {
         this.latestSharedRoom = sharedSnap;
         this.emitLocalView();
@@ -190,9 +227,41 @@ export class FirebaseRoomClient {
         this.emitLocalView();
         this.writeTypingThrottled(code, tableId, liveTyping);
       },
+      onRoomExpired: async (expiredCode, reasonMsg) => {
+        await deleteDoc(doc(db, 'rooms', expiredCode)).catch(() => {});
+        if (this.activeCode === expiredCode) {
+          this.cleanupListeners();
+          this.activeCode = null;
+          this.hasConfirmedJoin = false;
+          this.latestSharedRoom = null;
+          this.onIdleStatusUpdate?.(null);
+          this.onRoomUpdate?.(null);
+          this.onError?.(reasonMsg);
+          this.startLobbyDirectoryListener();
+        }
+      },
+      onPlayerRemoved: (code, removedSessionId, reason) => {
+        if (this.activeCode === code && removedSessionId === this.sessionId) {
+          // Host itself went AFK while another active human took over as new Host
+          this.hostCore.rooms.delete(code);
+          this.cleanupListeners();
+          this.activeCode = null;
+          this.hasConfirmedJoin = false;
+          this.latestSharedRoom = null;
+          this.onIdleStatusUpdate?.(null);
+          this.onRoomUpdate?.(null);
+          this.onError?.(
+            reason === 'afk'
+              ? '⏱️ Disconnesso dalla lobby dopo 15 minuti di inattività.'
+              : 'Sei stato rimosso dalla stanza.'
+          );
+          this.startLobbyDirectoryListener();
+        }
+      },
     });
 
-    // Start watching active lobbies while on Home screen
+    this.setupDomActivityListeners();
+    this.startIdleMonitor();
     this.startLobbyDirectoryListener();
 
     // Firebase client starts ready immediately
@@ -202,7 +271,141 @@ export class FirebaseRoomClient {
   destroy() {
     this.cleanupListeners();
     this.stopLobbyDirectoryListener();
+    this.teardownDomActivityListeners();
+    if (this.idleMonitorTimer) {
+      clearInterval(this.idleMonitorTimer);
+      this.idleMonitorTimer = null;
+    }
     this.hostCore.destroy();
+  }
+
+  setupDomActivityListeners() {
+    if (typeof window === 'undefined') return;
+
+    this._onAnyInteract = () => this.recordUserActivity();
+    this._onMouseMove = () => {
+      const now = Date.now();
+      if (now - this.lastMouseMoveRecordAt >= 2500) {
+        this.lastMouseMoveRecordAt = now;
+        this.recordUserActivity();
+      }
+    };
+    this._onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        this.recordUserActivity();
+      }
+    };
+
+    window.addEventListener('pointerdown', this._onAnyInteract, { passive: true });
+    window.addEventListener('keydown', this._onAnyInteract, { passive: true });
+    window.addEventListener('touchstart', this._onAnyInteract, { passive: true });
+    window.addEventListener('scroll', this._onAnyInteract, { passive: true });
+    window.addEventListener('mousemove', this._onMouseMove, { passive: true });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this._onVisibility);
+    }
+  }
+
+  teardownDomActivityListeners() {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('pointerdown', this._onAnyInteract);
+    window.removeEventListener('keydown', this._onAnyInteract);
+    window.removeEventListener('touchstart', this._onAnyInteract);
+    window.removeEventListener('scroll', this._onAnyInteract);
+    window.removeEventListener('mousemove', this._onMouseMove);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibility);
+    }
+  }
+
+  recordUserActivity() {
+    const now = Date.now();
+    this.lastUserActivityAt = now;
+
+    const code = this.activeCode;
+    if (!code || this.latestSharedRoom?.phase !== 'lobby') return;
+
+    const hostRoom = this.hostCore.getRoom(code);
+    if (hostRoom) {
+      this.hostCore.touchPlayerActivity(hostRoom, this.sessionId);
+      return;
+    }
+
+    // Throttled sign-of-life ping from Guest to Host
+    const pingThrottleMs = Math.min(45000, Math.max(250, Math.floor(this.userAfkTimeoutMs / 3)));
+    if (now - this.lastActivityPingSentAt >= pingThrottleMs) {
+      this.lastActivityPingSentAt = now;
+      addDoc(collection(db, 'rooms', code, 'actions'), {
+        type: 'lobby:ping',
+        sessionId: this.sessionId,
+        ts: now,
+      }).catch(() => {});
+    }
+  }
+
+  startIdleMonitor() {
+    const checkEveryMs = Math.min(1000, Math.max(200, Math.floor(this.userAfkTimeoutMs / 5)));
+    this.idleMonitorTimer = setInterval(async () => {
+      const now = Date.now();
+
+      if (!this.activeCode || !this.latestSharedRoom || this.latestSharedRoom.phase !== 'lobby') {
+        this.lastUserActivityAt = now;
+        this.onIdleStatusUpdate?.(null);
+        return;
+      }
+
+      const lobbyOpenedAt =
+        this.latestSharedRoom.lobbyOpenedAt || this.latestSharedRoom.createdAt || now;
+      const lobbyMsLeft = Math.max(0, this.lobbyIdleTimeoutMs - (now - lobbyOpenedAt));
+      const userIdleMsLeft = Math.max(
+        0,
+        this.userAfkTimeoutMs - (now - this.lastUserActivityAt)
+      );
+
+      this.onIdleStatusUpdate?.({ userIdleMsLeft, lobbyMsLeft });
+
+      if (this.isDisconnecting) return;
+
+      // Client-side fallback if Host tab was suspended when 30-min lobby timer expires
+      if (now - lobbyOpenedAt >= this.lobbyIdleTimeoutMs + 2000) {
+        await this.disconnectWithReason(
+          '⏱️ Lobby chiusa automaticamente: sono passati 30 minuti senza avviare la partita.',
+          true
+        );
+        return;
+      }
+
+      // Client-side 15-min AFK auto-disconnect
+      if (userIdleMsLeft <= 0 && !this.hostCore.getRoom(this.activeCode)) {
+        await this.disconnectWithReason(
+          '⏱️ Disconnesso dalla lobby dopo 15 minuti di inattività.',
+          false
+        );
+      }
+    }, checkEveryMs);
+  }
+
+  async disconnectWithReason(reasonMsg, deleteEntireRoom = false) {
+    if (this.isDisconnecting) return;
+    this.isDisconnecting = true;
+    try {
+      const code = this.activeCode;
+      if (code && deleteEntireRoom) {
+        await deleteDoc(doc(db, 'rooms', code)).catch(() => {});
+        this.cleanupListeners();
+        this.activeCode = null;
+        this.hasConfirmedJoin = false;
+        this.latestSharedRoom = null;
+        this.startLobbyDirectoryListener();
+      } else {
+        await this.leaveRoom();
+      }
+      this.onIdleStatusUpdate?.(null);
+      this.onRoomUpdate?.(null);
+      if (reasonMsg) this.onError?.(reasonMsg);
+    } finally {
+      this.isDisconnecting = false;
+    }
   }
 
   cleanupListeners() {
@@ -260,7 +463,7 @@ export class FirebaseRoomClient {
     const now = Date.now();
     const list = [];
     for (const raw of this.rawRoomsCache.values()) {
-      const summary = formatActiveLobbySummary(raw, now);
+      const summary = formatActiveLobbySummary(raw, now, this.lobbyIdleTimeoutMs);
       if (summary) list.push(summary);
     }
 
@@ -328,6 +531,8 @@ export class FirebaseRoomClient {
     this.cleanupListeners();
     this.stopLobbyDirectoryListener();
     this.activeCode = code;
+    this.hasConfirmedJoin = Boolean(isHost);
+    this.lastUserActivityAt = Date.now();
     this.typingMap = {};
 
     // 1. Live Room Document Listener
@@ -336,32 +541,64 @@ export class FirebaseRoomClient {
       (snap) => {
         this.onConnectionChange?.(true);
         if (!snap.exists()) {
-          // Room was closed/deleted by host
           if (!this.hostCore.getRoom(code)) {
+            const openedAt =
+              this.latestSharedRoom?.lobbyOpenedAt ||
+              this.latestSharedRoom?.createdAt ||
+              0;
+            const wasLobbyExpired =
+              this.latestSharedRoom?.phase === 'lobby' &&
+              openedAt > 0 &&
+              Date.now() - openedAt >= this.lobbyIdleTimeoutMs - 5000;
+
             this.cleanupListeners();
             this.activeCode = null;
+            this.hasConfirmedJoin = false;
             this.latestSharedRoom = null;
+            this.onIdleStatusUpdate?.(null);
             this.onRoomUpdate?.(null);
-            this.onError?.('La stanza è stata chiusa.');
+            this.onError?.(
+              wasLobbyExpired
+                ? '⏱️ Lobby chiusa automaticamente: sono passati 30 minuti senza avviare la partita.'
+                : 'La stanza è stata chiusa.'
+            );
             this.startLobbyDirectoryListener();
           }
           return;
         }
         const data = snap.data();
+        const amInPlayers = (data.players || []).some(
+          (p) => p.sessionId === this.sessionId
+        );
 
-        // Clear join ack timeout once we appear in players list
-        if (
-          this.joinAckTimer &&
-          (data.players || []).some((p) => p.sessionId === this.sessionId)
-        ) {
-          clearTimeout(this.joinAckTimer);
-          this.joinAckTimer = null;
+        if (amInPlayers) {
+          this.hasConfirmedJoin = true;
+          if (this.joinAckTimer) {
+            clearTimeout(this.joinAckTimer);
+            this.joinAckTimer = null;
+          }
+        } else if (this.hasConfirmedJoin && !this.hostCore.getRoom(code)) {
+          // Removed by Host (either 15m AFK timeout or manual kick)
+          const reason = data.removedReasons?.[this.sessionId];
+          this.cleanupListeners();
+          this.activeCode = null;
+          this.hasConfirmedJoin = false;
+          this.latestSharedRoom = null;
+          this.onIdleStatusUpdate?.(null);
+          this.onRoomUpdate?.(null);
+          this.onError?.(
+            reason === 'afk'
+              ? '⏱️ Disconnesso dalla lobby dopo 15 minuti di inattività.'
+              : 'Sei stato rimosso dalla stanza dal Regista.'
+          );
+          this.startLobbyDirectoryListener();
+          return;
         }
 
         // If we are NOT the in-memory host, update from cloud snapshot
         if (!this.hostCore.getRoom(code)) {
-          // If this tab WAS the host and just reloaded the page, rehydrate host engine!
-          if (data.hostSessionId === this.sessionId) {
+          // If this tab WAS the host (or was promoted to host!), rehydrate host engine!
+          if (data.hostSessionId === this.sessionId && amInPlayers) {
             this.hostCore.rehydrateRoomFromCloud(data);
             this.startHostActionsListener(code);
             this.startHostHeartbeat(code);
@@ -426,7 +663,11 @@ export class FirebaseRoomClient {
   }
 
   async executeOnHostCore(room, senderSessionId, msg) {
+    this.hostCore.touchPlayerActivity(room, senderSessionId);
+
     switch (msg.type) {
+      case 'lobby:ping':
+        break;
       case 'room:join':
         this.hostCore.addOrReconnectPlayer(room, {
           name: msg.name,
@@ -486,6 +727,7 @@ export class FirebaseRoomClient {
 
   async createRoom({ name, isLobbyOpen = true }) {
     try {
+      this.lastUserActivityAt = Date.now();
       let code = this.hostCore.generateRoomCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         const existing = await getDoc(doc(db, 'rooms', code));
@@ -518,6 +760,7 @@ export class FirebaseRoomClient {
     if (!upper) return;
 
     try {
+      this.lastUserActivityAt = Date.now();
       const snap = await getDoc(doc(db, 'rooms', upper));
       if (!snap.exists()) {
         this.onError?.(`Stanza "${upper}" non trovata.`);
@@ -529,7 +772,7 @@ export class FirebaseRoomClient {
       const alreadyIn = players.some((p) => p.sessionId === this.sessionId);
 
       // Host tab reload recovery!
-      if (data.hostSessionId === this.sessionId) {
+      if (data.hostSessionId === this.sessionId && alreadyIn) {
         const room = this.hostCore.rehydrateRoomFromCloud(data);
         this.latestSharedRoom = this.hostCore.serializeSharedRoom(room);
         this.subscribeToRoomStreams(upper, true);
@@ -538,6 +781,18 @@ export class FirebaseRoomClient {
       }
 
       if (!alreadyIn) {
+        const openedAt = data.lobbyOpenedAt || data.createdAt || 0;
+        if (
+          (!data.phase || data.phase === 'lobby') &&
+          openedAt > 0 &&
+          Date.now() - openedAt >= this.lobbyIdleTimeoutMs
+        ) {
+          await deleteDoc(doc(db, 'rooms', upper)).catch(() => {});
+          this.onError?.(
+            '⏱️ Questa lobby è scaduta (30 minuti senza avviare la partita).'
+          );
+          return;
+        }
         if (data.phase && data.phase !== 'lobby') {
           this.onError?.('La partita è già in corso! Questa lobby ora è chiusa.');
           return;
@@ -563,7 +818,6 @@ export class FirebaseRoomClient {
         ts: Date.now(),
       });
 
-      // Self-healing check in case the host closed their browser tab without leaving
       if (!alreadyIn) {
         this.joinAckTimer = setTimeout(async () => {
           const joined = (this.latestSharedRoom?.players || []).some(
@@ -573,7 +827,9 @@ export class FirebaseRoomClient {
             await deleteDoc(doc(db, 'rooms', upper)).catch(() => {});
             this.cleanupListeners();
             this.activeCode = null;
+            this.hasConfirmedJoin = false;
             this.latestSharedRoom = null;
+            this.onIdleStatusUpdate?.(null);
             this.onRoomUpdate?.(null);
             this.onError?.("Questa lobby non è più attiva (l'host si è disconnesso).");
             this.startLobbyDirectoryListener();
@@ -588,6 +844,8 @@ export class FirebaseRoomClient {
   async send(payload) {
     const code = this.activeCode;
     if (!code) return;
+
+    this.lastUserActivityAt = Date.now();
 
     const hostRoom = this.hostCore.getRoom(code);
     if (hostRoom) {
@@ -641,7 +899,6 @@ export class FirebaseRoomClient {
         if (remainingHumans.length === 0) {
           await deleteDoc(doc(db, 'rooms', code)).catch(() => {});
         } else {
-          // Promote next human player to host if host left in lobby
           hostRoom.players = hostRoom.players.filter((p) => p.sessionId !== this.sessionId);
           hostRoom.hostSessionId = remainingHumans[0].sessionId;
           const snap = this.hostCore.serializeSharedRoom(hostRoom);
@@ -657,7 +914,9 @@ export class FirebaseRoomClient {
     }
     this.cleanupListeners();
     this.activeCode = null;
+    this.hasConfirmedJoin = false;
     this.latestSharedRoom = null;
+    this.onIdleStatusUpdate?.(null);
     this.startLobbyDirectoryListener();
   }
 }

@@ -14,6 +14,8 @@ import {
 import { validateWithGemini } from './aiValidator.js';
 
 export const MAX_PLAYERS = 30;
+export const LOBBY_UNSTARTED_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes without starting match
+export const USER_LOBBY_AFK_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes user inactivity in lobby
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const LUT_COLORS = [
@@ -56,10 +58,21 @@ function shuffle(arr) {
 }
 
 export class GameCore {
-  constructor({ onStateChange, onTypingChange } = {}) {
+  constructor({
+    onStateChange,
+    onTypingChange,
+    onRoomExpired,
+    onPlayerRemoved,
+    lobbyIdleTimeoutMs,
+    userAfkTimeoutMs,
+  } = {}) {
     this.rooms = new Map();
     this.onStateChange = onStateChange || null;
     this.onTypingChange = onTypingChange || null;
+    this.onRoomExpired = onRoomExpired || null;
+    this.onPlayerRemoved = onPlayerRemoved || null;
+    this.lobbyIdleTimeoutMs = lobbyIdleTimeoutMs ?? LOBBY_UNSTARTED_TIMEOUT_MS;
+    this.userAfkTimeoutMs = userAfkTimeoutMs ?? USER_LOBBY_AFK_TIMEOUT_MS;
     this.tickInterval = setInterval(() => this.tick(), 250);
   }
 
@@ -81,13 +94,16 @@ export class GameCore {
 
   createRoom({ code: forcedCode, hostName, sessionId, isLobbyOpen = true }) {
     const code = forcedCode || this.generateRoomCode();
+    const now = Date.now();
     const room = {
       code,
-      createdAt: Date.now(),
-      lastActivityAt: Date.now(),
+      createdAt: now,
+      lobbyOpenedAt: now,
+      lastActivityAt: now,
       hostSessionId: sessionId,
       phase: 'lobby',
       players: [],
+      removedReasons: {},
       settings: {
         enabledPacks: ['pop', 'general', 'daily', 'custom'],
         customCategories: [],
@@ -123,13 +139,19 @@ export class GameCore {
       entries: parseRawItems(c.entries || []),
     }));
 
+    const nowTs = Date.now();
     const room = {
       code: snap.code,
-      createdAt: snap.createdAt || Date.now(),
-      lastActivityAt: Date.now(),
+      createdAt: snap.createdAt || nowTs,
+      lobbyOpenedAt: snap.lobbyOpenedAt || snap.createdAt || nowTs,
+      lastActivityAt: nowTs,
       hostSessionId: snap.hostSessionId,
       phase: snap.phase || 'lobby',
-      players: (snap.players || []).map((p) => ({ ...p })),
+      players: (snap.players || []).map((p) => ({
+        ...p,
+        lastActiveAt: p.lastActiveAt || nowTs,
+      })),
+      removedReasons: { ...(snap.removedReasons || {}) },
       settings: {
         enabledPacks: snap.settings?.enabledPacks || ['pop', 'general', 'daily', 'custom'],
         customCategories: customCats,
@@ -204,12 +226,27 @@ export class GameCore {
     return `${base} ${n}`.slice(0, 18);
   }
 
+  touchPlayerActivity(room, sessionId) {
+    if (!room || !sessionId) return;
+    const now = Date.now();
+    room.lastActivityAt = now;
+    const player = room.players.find((p) => p.sessionId === sessionId);
+    if (player) {
+      player.lastActiveAt = now;
+    }
+  }
+
   addOrReconnectPlayer(room, { name, sessionId }) {
-    room.lastActivityAt = Date.now();
+    const now = Date.now();
+    room.lastActivityAt = now;
+    if (room.removedReasons && room.removedReasons[sessionId]) {
+      delete room.removedReasons[sessionId];
+    }
     let player = room.players.find((p) => p.sessionId === sessionId);
 
     if (player) {
       player.connected = true;
+      player.lastActiveAt = now;
       if (name && room.phase === 'lobby') {
         player.name = this.uniqueName(room, name, player.id);
       }
@@ -239,6 +276,7 @@ export class GameCore {
       color,
       isBot: false,
       connected: true,
+      lastActiveAt: now,
       lives: STARTING_LIVES,
       extraLifeEarnedInPhase: false,
       score: 0,
@@ -274,7 +312,12 @@ export class GameCore {
     if (room.hostSessionId !== requesterSessionId || room.phase !== 'lobby') return;
     const idx = room.players.findIndex((p) => p.id === targetPlayerId);
     if (idx === -1) return;
-    if (room.players[idx].sessionId === requesterSessionId) return;
+    const target = room.players[idx];
+    if (target.sessionId === requesterSessionId) return;
+    if (!target.isBot) {
+      room.removedReasons = room.removedReasons || {};
+      room.removedReasons[target.sessionId] = 'kick';
+    }
     room.players.splice(idx, 1);
     this.emitState(room);
   }
@@ -983,12 +1026,15 @@ export class GameCore {
   returnToLobby(room, requesterSessionId) {
     if (room.hostSessionId !== requesterSessionId) return;
     this.clearRoomBotTimers(room);
+    const now = Date.now();
     room.phase = 'lobby';
+    room.lobbyOpenedAt = now;
     room.tables.clear();
     room.podium = null;
     room.wildcardPlayerId = null;
 
     for (const p of room.players) {
+      p.lastActiveAt = now;
       p.lives = STARTING_LIVES;
       p.extraLifeEarnedInPhase = false;
       p.score = 0;
@@ -1104,7 +1150,60 @@ export class GameCore {
   tick() {
     const now = Date.now();
 
-    for (const room of this.rooms.values()) {
+    for (const room of Array.from(this.rooms.values())) {
+      if (room.phase === 'lobby') {
+        // 1) Auto-close lobby after 30 minutes if nobody started the match
+        if (now - (room.lobbyOpenedAt || room.createdAt) >= this.lobbyIdleTimeoutMs) {
+          const expiredCode = room.code;
+          this.clearRoomBotTimers(room);
+          this.rooms.delete(expiredCode);
+          this.onRoomExpired?.(
+            expiredCode,
+            '⏱️ Lobby chiusa automaticamente: sono passati 30 minuti senza avviare la partita.'
+          );
+          continue;
+        }
+
+        // 2) Auto-disconnect human players after 15 minutes without signs of life
+        const afkPlayers = room.players.filter(
+          (p) =>
+            !p.isBot &&
+            now - (p.lastActiveAt || room.lobbyOpenedAt || room.createdAt) >=
+              this.userAfkTimeoutMs
+        );
+        if (afkPlayers.length > 0) {
+          room.removedReasons = room.removedReasons || {};
+          for (const afk of afkPlayers) {
+            room.removedReasons[afk.sessionId] = 'afk';
+            room.players = room.players.filter((p) => p.id !== afk.id);
+          }
+
+          const remainingHumans = room.players.filter(
+            (p) => !p.isBot && p.connected !== false
+          );
+          if (remainingHumans.length === 0) {
+            const expiredCode = room.code;
+            this.clearRoomBotTimers(room);
+            this.rooms.delete(expiredCode);
+            this.onRoomExpired?.(
+              expiredCode,
+              '⏱️ Disconnesso automaticamente dalla lobby dopo 15 minuti di inattività.'
+            );
+            continue;
+          }
+
+          if (!remainingHumans.some((p) => p.sessionId === room.hostSessionId)) {
+            room.hostSessionId = remainingHumans[0].sessionId;
+          }
+
+          this.emitState(room);
+          for (const afk of afkPlayers) {
+            this.onPlayerRemoved?.(room.code, afk.sessionId, 'afk');
+          }
+        }
+        continue;
+      }
+
       if (room.phase === 'final_intro' && now >= room.finalIntroEndsAt) {
         this.launchFinalCutFromIntro(room);
         continue;
@@ -1194,10 +1293,12 @@ export class GameCore {
     return {
       code: room.code,
       createdAt: room.createdAt,
+      lobbyOpenedAt: room.lobbyOpenedAt || room.createdAt,
       updatedAt: Date.now(),
       hostSessionId: room.hostSessionId,
       phase: room.phase,
       maxPlayers: MAX_PLAYERS,
+      removedReasons: room.removedReasons || {},
       settings: {
         enabledPacks: room.settings.enabledPacks,
         forceGroupsForSmallRoom: Boolean(room.settings.forceGroupsForSmallRoom),
@@ -1219,6 +1320,7 @@ export class GameCore {
         isBot: Boolean(p.isBot),
         isHost: p.sessionId === room.hostSessionId,
         connected: Boolean(p.connected),
+        lastActiveAt: p.lastActiveAt || room.lobbyOpenedAt || room.createdAt,
         lives: p.lives,
         extraLifeEarnedInPhase: Boolean(p.extraLifeEarnedInPhase),
         score: p.score,
