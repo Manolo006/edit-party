@@ -434,9 +434,18 @@ export class FirebaseRoomClient {
         });
         this.hostCore.emitState(room);
         break;
-      case 'room:leave':
+      case 'room:leave': {
         this.hostCore.removePlayerBySession(room, senderSessionId);
+        const anyConnectedHuman = room.players.some(
+          (p) => !p.isBot && p.connected !== false
+        );
+        if (!anyConnectedHuman) {
+          this.hostCore.clearRoomBotTimers(room);
+          this.hostCore.rooms.delete(room.code);
+          await deleteDoc(doc(db, 'rooms', room.code)).catch(() => {});
+        }
         break;
+      }
       case 'lobby:add_bots':
         this.hostCore.addBots(room, senderSessionId, Number(msg.count) || 1, Boolean(msg.fillTo));
         break;
@@ -624,7 +633,7 @@ export class FirebaseRoomClient {
       const hostRoom = this.hostCore.getRoom(code);
       if (hostRoom) {
         const remainingHumans = hostRoom.players.filter(
-          (p) => !p.isBot && p.sessionId !== this.sessionId
+          (p) => !p.isBot && p.connected !== false && p.sessionId !== this.sessionId
         );
         this.hostCore.clearRoomBotTimers(hostRoom);
         this.hostCore.rooms.delete(code);

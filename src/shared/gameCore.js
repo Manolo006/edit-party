@@ -255,10 +255,16 @@ export class GameCore {
   }
 
   removePlayerBySession(room, sessionId) {
-    if (!room || room.phase !== 'lobby') return;
-    room.players = room.players.filter((p) => p.sessionId !== sessionId);
+    if (!room) return;
+    if (room.phase === 'lobby' || room.phase === 'podium') {
+      room.players = room.players.filter((p) => p.sessionId !== sessionId);
+    } else {
+      const target = room.players.find((p) => p.sessionId === sessionId);
+      if (target) target.connected = false;
+    }
     if (room.hostSessionId === sessionId && room.players.length > 0) {
-      const nextHost = room.players.find((p) => !p.isBot) || room.players[0];
+      const nextHost =
+        room.players.find((p) => !p.isBot && p.connected !== false) || room.players[0];
       room.hostSessionId = nextHost.sessionId;
     }
     this.emitState(room);
