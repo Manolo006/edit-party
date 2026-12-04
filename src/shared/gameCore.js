@@ -79,7 +79,7 @@ export class GameCore {
     return code;
   }
 
-  createRoom({ code: forcedCode, hostName, sessionId }) {
+  createRoom({ code: forcedCode, hostName, sessionId, isLobbyOpen = true }) {
     const code = forcedCode || this.generateRoomCode();
     const room = {
       code,
@@ -92,6 +92,7 @@ export class GameCore {
         enabledPacks: ['pop', 'general', 'daily', 'custom'],
         customCategories: [],
         forceGroupsForSmallRoom: false,
+        isLobbyOpen: isLobbyOpen !== false,
         geminiApiKey: '',
       },
       usedCategoryIds: new Set(),
@@ -133,6 +134,7 @@ export class GameCore {
         enabledPacks: snap.settings?.enabledPacks || ['pop', 'general', 'daily', 'custom'],
         customCategories: customCats,
         forceGroupsForSmallRoom: Boolean(snap.settings?.forceGroupsForSmallRoom),
+        isLobbyOpen: snap.settings?.isLobbyOpen !== false,
         geminiApiKey: '',
       },
       usedCategoryIds: new Set(),
@@ -214,11 +216,18 @@ export class GameCore {
       return player;
     }
 
+    if (room.phase !== 'lobby') {
+      throw new Error('Partita già in corso! La lobby è chiusa.');
+    }
+
+    if (room.settings.isLobbyOpen === false) {
+      throw new Error("Questa lobby è stata chiusa dall'host.");
+    }
+
     if (room.players.length >= MAX_PLAYERS) {
       throw new Error('Stanza piena! Massimo 30 giocatori raggiunto.');
     }
 
-    const joiningMidGame = room.phase !== 'lobby';
     const id = `p_${randomHex(8)}`;
     const cleanName = this.uniqueName(room, name);
     const color = LUT_COLORS[room.players.length % LUT_COLORS.length];
@@ -230,14 +239,14 @@ export class GameCore {
       color,
       isBot: false,
       connected: true,
-      lives: joiningMidGame ? 0 : STARTING_LIVES,
+      lives: STARTING_LIVES,
       extraLifeEarnedInPhase: false,
       score: 0,
       lifeProgress: 0,
       wowCount: 0,
       acceptedCount: 0,
-      groupId: joiningMidGame ? 'SPECTATOR' : null,
-      status: joiningMidGame ? 'eliminated' : 'alive',
+      groupId: null,
+      status: 'alive',
       qualificationReason: null,
     };
 
@@ -310,6 +319,9 @@ export class GameCore {
     }
     if (typeof patch.forceGroupsForSmallRoom === 'boolean') {
       room.settings.forceGroupsForSmallRoom = patch.forceGroupsForSmallRoom;
+    }
+    if (typeof patch.isLobbyOpen === 'boolean') {
+      room.settings.isLobbyOpen = patch.isLobbyOpen;
     }
     if (typeof patch.geminiApiKey === 'string') {
       room.settings.geminiApiKey = patch.geminiApiKey.trim();
@@ -1183,6 +1195,7 @@ export class GameCore {
       settings: {
         enabledPacks: room.settings.enabledPacks,
         forceGroupsForSmallRoom: Boolean(room.settings.forceGroupsForSmallRoom),
+        isLobbyOpen: room.settings.isLobbyOpen !== false,
         hasGeminiKey: Boolean(room.settings.geminiApiKey),
         customCategories: room.settings.customCategories.map((c) => ({
           id: c.id,

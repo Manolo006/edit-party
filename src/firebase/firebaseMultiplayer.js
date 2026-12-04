@@ -23,8 +23,65 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
+const STALE_LOBBY_MS = 3 * 60 * 1000; // 3 minutes without host heartbeat
+const HOST_HEARTBEAT_MS = 25 * 1000;
+
 function sanitizeForFirestore(obj) {
   return JSON.parse(JSON.stringify(obj));
+}
+
+export function formatActiveLobbySummary(rawRoom, now = Date.now()) {
+  if (!rawRoom || !rawRoom.code) return null;
+  const lastActive = rawRoom.updatedAt || rawRoom.createdAt || 0;
+  if (now - lastActive > STALE_LOBBY_MS) return null;
+
+  const players = rawRoom.players || [];
+  const humans = players.filter((p) => !p.isBot && p.connected !== false);
+  if (humans.length === 0) return null;
+
+  const bots = players.filter((p) => p.isBot);
+  const hostPlayer =
+    players.find((p) => p.sessionId === rawRoom.hostSessionId) || humans[0];
+  const maxPlayers = rawRoom.maxPlayers || 30;
+  const phase = rawRoom.phase || 'lobby';
+  const isLobbyOpenSetting = rawRoom.settings?.isLobbyOpen !== false;
+  const isFull = players.length >= maxPlayers;
+
+  let status = 'open'; // 'open' | 'closed_host' | 'in_game' | 'full'
+  let statusLabel = 'APERTA';
+
+  if (phase !== 'lobby') {
+    status = 'in_game';
+    const phaseLabel =
+      phase === 'groups'
+        ? 'GIRONI'
+        : phase === 'final_intro' || phase === 'final'
+        ? 'FINAL CUT'
+        : 'PODIO';
+    statusLabel = `CHIUSA • ${phaseLabel}`;
+  } else if (isFull) {
+    status = 'full';
+    statusLabel = 'CHIUSA • PIENA';
+  } else if (!isLobbyOpenSetting) {
+    status = 'closed_host';
+    statusLabel = 'CHIUSA';
+  }
+
+  return {
+    code: rawRoom.code,
+    hostName: hostPlayer?.name || 'Regista',
+    hostColor: hostPlayer?.color || '#ff5a26',
+    playerCount: players.length,
+    humanCount: humans.length,
+    botCount: bots.length,
+    maxPlayers,
+    phase,
+    isOpen: status === 'open',
+    status,
+    statusLabel,
+    createdAt: rawRoom.createdAt || lastActive,
+    updatedAt: lastActive,
+  };
 }
 
 export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {}) {
@@ -41,6 +98,7 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
     settings: {
       enabledPacks: sharedRoom.settings?.enabledPacks || ['pop', 'general', 'daily', 'custom'],
       forceGroupsForSmallRoom: Boolean(sharedRoom.settings?.forceGroupsForSmallRoom),
+      isLobbyOpen: sharedRoom.settings?.isLobbyOpen !== false,
       hasGeminiKey: Boolean(sharedRoom.settings?.hasGeminiKey),
       customCategories: (sharedRoom.settings?.customCategories || []).map((c) => ({
         ...c,
@@ -98,9 +156,10 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
 }
 
 export class FirebaseRoomClient {
-  constructor({ sessionId, onRoomUpdate, onError, onConnectionChange }) {
+  constructor({ sessionId, onRoomUpdate, onLobbiesUpdate, onError, onConnectionChange }) {
     this.sessionId = sessionId;
     this.onRoomUpdate = onRoomUpdate;
+    this.onLobbiesUpdate = onLobbiesUpdate;
     this.onError = onError;
     this.onConnectionChange = onConnectionChange;
 
@@ -110,6 +169,11 @@ export class FirebaseRoomClient {
     this.unsubRoom = null;
     this.unsubTyping = null;
     this.unsubActions = null;
+    this.unsubDirectory = null;
+    this.directoryPruneTimer = null;
+    this.hostHeartbeatTimer = null;
+    this.joinAckTimer = null;
+    this.rawRoomsCache = new Map();
     this.processedActionIds = new Set();
 
     this.lastTypingWriteAt = {};
@@ -128,12 +192,16 @@ export class FirebaseRoomClient {
       },
     });
 
+    // Start watching active lobbies while on Home screen
+    this.startLobbyDirectoryListener();
+
     // Firebase client starts ready immediately
     setTimeout(() => this.onConnectionChange?.(true), 10);
   }
 
   destroy() {
     this.cleanupListeners();
+    this.stopLobbyDirectoryListener();
     this.hostCore.destroy();
   }
 
@@ -144,6 +212,75 @@ export class FirebaseRoomClient {
     this.unsubRoom = null;
     this.unsubTyping = null;
     this.unsubActions = null;
+
+    if (this.hostHeartbeatTimer) {
+      clearInterval(this.hostHeartbeatTimer);
+      this.hostHeartbeatTimer = null;
+    }
+    if (this.joinAckTimer) {
+      clearTimeout(this.joinAckTimer);
+      this.joinAckTimer = null;
+    }
+  }
+
+  startLobbyDirectoryListener() {
+    if (this.unsubDirectory) return;
+
+    this.unsubDirectory = onSnapshot(
+      collection(db, 'rooms'),
+      (qs) => {
+        this.onConnectionChange?.(true);
+        this.rawRoomsCache.clear();
+        qs.forEach((docSnap) => {
+          this.rawRoomsCache.set(docSnap.id, docSnap.data());
+        });
+        this.emitLobbyDirectory();
+      },
+      (err) => {
+        console.warn('Lobby directory listener error:', err?.message);
+      }
+    );
+
+    this.directoryPruneTimer = setInterval(() => {
+      this.emitLobbyDirectory();
+    }, 15000);
+  }
+
+  stopLobbyDirectoryListener() {
+    this.unsubDirectory?.();
+    this.unsubDirectory = null;
+    if (this.directoryPruneTimer) {
+      clearInterval(this.directoryPruneTimer);
+      this.directoryPruneTimer = null;
+    }
+  }
+
+  emitLobbyDirectory() {
+    if (!this.onLobbiesUpdate) return;
+    const now = Date.now();
+    const list = [];
+    for (const raw of this.rawRoomsCache.values()) {
+      const summary = formatActiveLobbySummary(raw, now);
+      if (summary) list.push(summary);
+    }
+
+    list.sort((a, b) => {
+      if (a.isOpen !== b.isOpen) return a.isOpen ? -1 : 1;
+      return b.createdAt - a.createdAt;
+    });
+
+    this.onLobbiesUpdate(list);
+  }
+
+  startHostHeartbeat(code) {
+    if (this.hostHeartbeatTimer) clearInterval(this.hostHeartbeatTimer);
+    this.hostHeartbeatTimer = setInterval(() => {
+      const hostRoom = this.hostCore.getRoom(code);
+      if (!hostRoom) return;
+      setDoc(doc(db, 'rooms', code), { updatedAt: Date.now() }, { merge: true }).catch(
+        () => {}
+      );
+    }, HOST_HEARTBEAT_MS);
   }
 
   emitLocalView() {
@@ -189,6 +326,7 @@ export class FirebaseRoomClient {
 
   subscribeToRoomStreams(code, isHost) {
     this.cleanupListeners();
+    this.stopLobbyDirectoryListener();
     this.activeCode = code;
     this.typingMap = {};
 
@@ -197,8 +335,28 @@ export class FirebaseRoomClient {
       doc(db, 'rooms', code),
       (snap) => {
         this.onConnectionChange?.(true);
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          // Room was closed/deleted by host
+          if (!this.hostCore.getRoom(code)) {
+            this.cleanupListeners();
+            this.activeCode = null;
+            this.latestSharedRoom = null;
+            this.onRoomUpdate?.(null);
+            this.onError?.('La stanza è stata chiusa.');
+            this.startLobbyDirectoryListener();
+          }
+          return;
+        }
         const data = snap.data();
+
+        // Clear join ack timeout once we appear in players list
+        if (
+          this.joinAckTimer &&
+          (data.players || []).some((p) => p.sessionId === this.sessionId)
+        ) {
+          clearTimeout(this.joinAckTimer);
+          this.joinAckTimer = null;
+        }
 
         // If we are NOT the in-memory host, update from cloud snapshot
         if (!this.hostCore.getRoom(code)) {
@@ -206,6 +364,7 @@ export class FirebaseRoomClient {
           if (data.hostSessionId === this.sessionId) {
             this.hostCore.rehydrateRoomFromCloud(data);
             this.startHostActionsListener(code);
+            this.startHostHeartbeat(code);
           }
           this.latestSharedRoom = data;
           this.emitLocalView();
@@ -224,7 +383,6 @@ export class FirebaseRoomClient {
           const typingData = ch.doc.data();
           this.typingMap[tableId] = typingData;
 
-          // Also keep host engine's liveTyping updated for non-host players
           const hostRoom = this.hostCore.getRoom(code);
           if (hostRoom) {
             const tbl = hostRoom.tables.get(tableId);
@@ -239,6 +397,7 @@ export class FirebaseRoomClient {
 
     if (isHost) {
       this.startHostActionsListener(code);
+      this.startHostHeartbeat(code);
     }
   }
 
@@ -316,14 +475,14 @@ export class FirebaseRoomClient {
     }
   }
 
-  async createRoom({ name }) {
+  async createRoom({ name, isLobbyOpen = true }) {
     try {
       let code = this.hostCore.generateRoomCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         const existing = await getDoc(doc(db, 'rooms', code));
         if (!existing.exists()) break;
         const ageMs = Date.now() - (existing.data()?.updatedAt || 0);
-        if (ageMs > 2 * 60 * 60 * 1000) break;
+        if (ageMs > STALE_LOBBY_MS) break;
         code = this.hostCore.generateRoomCode();
       }
 
@@ -331,6 +490,7 @@ export class FirebaseRoomClient {
         code,
         hostName: name,
         sessionId: this.sessionId,
+        isLobbyOpen,
       });
 
       const shared = this.hostCore.serializeSharedRoom(room);
@@ -356,11 +516,8 @@ export class FirebaseRoomClient {
       }
 
       const data = snap.data();
-      const alreadyIn = (data.players || []).some((p) => p.sessionId === this.sessionId);
-      if (!alreadyIn && (data.players || []).length >= 30) {
-        this.onError?.('Stanza piena! Massimo 30 giocatori raggiunto.');
-        return;
-      }
+      const players = data.players || [];
+      const alreadyIn = players.some((p) => p.sessionId === this.sessionId);
 
       // Host tab reload recovery!
       if (data.hostSessionId === this.sessionId) {
@@ -369,6 +526,21 @@ export class FirebaseRoomClient {
         this.subscribeToRoomStreams(upper, true);
         this.emitLocalView();
         return;
+      }
+
+      if (!alreadyIn) {
+        if (data.phase && data.phase !== 'lobby') {
+          this.onError?.('La partita è già in corso! Questa lobby ora è chiusa.');
+          return;
+        }
+        if (data.settings?.isLobbyOpen === false) {
+          this.onError?.("Questa lobby è chiusa dall'host.");
+          return;
+        }
+        if (players.length >= (data.maxPlayers || 30)) {
+          this.onError?.('Stanza piena! Massimo 30 giocatori raggiunto.');
+          return;
+        }
       }
 
       this.latestSharedRoom = data;
@@ -381,8 +553,26 @@ export class FirebaseRoomClient {
         sessionId: this.sessionId,
         ts: Date.now(),
       });
+
+      // Self-healing check in case the host closed their browser tab without leaving
+      if (!alreadyIn) {
+        this.joinAckTimer = setTimeout(async () => {
+          const joined = (this.latestSharedRoom?.players || []).some(
+            (p) => p.sessionId === this.sessionId
+          );
+          if (!joined && this.activeCode === upper) {
+            await deleteDoc(doc(db, 'rooms', upper)).catch(() => {});
+            this.cleanupListeners();
+            this.activeCode = null;
+            this.latestSharedRoom = null;
+            this.onRoomUpdate?.(null);
+            this.onError?.("Questa lobby non è più attiva (l'host si è disconnesso).");
+            this.startLobbyDirectoryListener();
+          }
+        }, 5000);
+      }
     } catch (err) {
-      this.onError?.(err?.message || 'Errore durante l\'ingresso nella stanza.');
+      this.onError?.(err?.message || "Errore durante l'ingresso nella stanza.");
     }
   }
 
@@ -433,9 +623,21 @@ export class FirebaseRoomClient {
     if (code) {
       const hostRoom = this.hostCore.getRoom(code);
       if (hostRoom) {
-        this.hostCore.removePlayerBySession(hostRoom, this.sessionId);
+        const remainingHumans = hostRoom.players.filter(
+          (p) => !p.isBot && p.sessionId !== this.sessionId
+        );
         this.hostCore.clearRoomBotTimers(hostRoom);
         this.hostCore.rooms.delete(code);
+
+        if (remainingHumans.length === 0) {
+          await deleteDoc(doc(db, 'rooms', code)).catch(() => {});
+        } else {
+          // Promote next human player to host if host left in lobby
+          hostRoom.players = hostRoom.players.filter((p) => p.sessionId !== this.sessionId);
+          hostRoom.hostSessionId = remainingHumans[0].sessionId;
+          const snap = this.hostCore.serializeSharedRoom(hostRoom);
+          await setDoc(doc(db, 'rooms', code), sanitizeForFirestore(snap)).catch(() => {});
+        }
       } else {
         await addDoc(collection(db, 'rooms', code, 'actions'), {
           type: 'room:leave',
@@ -447,5 +649,6 @@ export class FirebaseRoomClient {
     this.cleanupListeners();
     this.activeCode = null;
     this.latestSharedRoom = null;
+    this.startLobbyDirectoryListener();
   }
 }

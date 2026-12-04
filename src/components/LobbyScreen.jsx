@@ -12,6 +12,8 @@ import {
   LogOut,
   Sliders,
   Sparkles,
+  Lock,
+  LockOpen,
   X,
 } from 'lucide-react';
 import { PACK_LABELS } from '../shared/categories.js';
@@ -119,7 +121,7 @@ export function LobbyScreen({ room, lanIp, onSend, onLeave }) {
             >
               CODICE CIAK STANZA • ENTRATA RAPIDA DA BROWSER
             </div>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, marginTop: 2 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 2 }}>
               <span
                 style={{
                   fontFamily: 'var(--font-mono)',
@@ -140,10 +142,82 @@ export function LobbyScreen({ room, lanIp, onSend, onLeave }) {
               >
                 {playerCount}/{room.maxPlayers} in sala
               </span>
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '0.68rem',
+                  fontWeight: 700,
+                  background:
+                    room.settings?.isLobbyOpen !== false
+                      ? 'rgba(52, 211, 153, 0.14)'
+                      : 'rgba(251, 191, 36, 0.14)',
+                  border: `1px solid ${
+                    room.settings?.isLobbyOpen !== false
+                      ? 'rgba(52, 211, 153, 0.45)'
+                      : 'rgba(251, 191, 36, 0.45)'
+                  }`,
+                  color:
+                    room.settings?.isLobbyOpen !== false
+                      ? 'var(--cine-green)'
+                      : 'var(--cine-amber)',
+                }}
+              >
+                {room.settings?.isLobbyOpen !== false ? (
+                  <>
+                    <LockOpen size={11} /> LOBBY APERTA
+                  </>
+                ) : (
+                  <>
+                    <Lock size={11} /> LOBBY CHIUSA
+                  </>
+                )}
+              </span>
             </div>
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {room.isHost && (
+              <button
+                type="button"
+                onClick={() =>
+                  onSend({
+                    type: 'lobby:settings',
+                    settings: { isLobbyOpen: room.settings?.isLobbyOpen === false },
+                  })
+                }
+                className="btn-cine btn-cine-sm"
+                style={{
+                  borderColor:
+                    room.settings?.isLobbyOpen !== false
+                      ? 'rgba(52, 211, 153, 0.45)'
+                      : 'rgba(251, 191, 36, 0.5)',
+                  color:
+                    room.settings?.isLobbyOpen !== false
+                      ? 'var(--cine-green)'
+                      : 'var(--cine-amber)',
+                }}
+                title={
+                  room.settings?.isLobbyOpen !== false
+                    ? 'Clicca per chiudere la lobby a nuovi ingressi'
+                    : 'Clicca per riaprire la lobby e renderla collegabile a tutti'
+                }
+              >
+                {room.settings?.isLobbyOpen !== false ? (
+                  <>
+                    <Lock size={14} /> CHIUDI LOBBY
+                  </>
+                ) : (
+                  <>
+                    <LockOpen size={14} /> APRI LOBBY
+                  </>
+                )}
+              </button>
+            )}
             <button type="button" onClick={copyInvite} className="btn-cine btn-cine-cyan btn-cine-sm">
               {copied ? <Check size={15} /> : <Copy size={15} />}
               {copied ? 'LINK COPIATO!' : 'COPIA LINK INVITO'}

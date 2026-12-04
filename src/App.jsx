@@ -28,6 +28,7 @@ export function App() {
   const [sessionId] = useState(getOrCreateSessionId);
   const [connected, setConnected] = useState(true);
   const [room, setRoom] = useState(null);
+  const [activeLobbies, setActiveLobbies] = useState([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [muted, setMuted] = useState(() => soundFX.muted);
   const [timecodeStr, setTimecodeStr] = useState('01:00:00:00');
@@ -56,6 +57,7 @@ export function App() {
     const client = new FirebaseRoomClient({
       sessionId,
       onConnectionChange: (isOk) => setConnected(isOk),
+      onLobbiesUpdate: (lobbies) => setActiveLobbies(lobbies),
       onRoomUpdate: (nextRoom) => {
         setRoom(nextRoom);
         setErrorMsg('');
@@ -89,9 +91,9 @@ export function App() {
     clientRef.current?.send(payload);
   }, []);
 
-  const handleCreateRoom = ({ name }) => {
+  const handleCreateRoom = ({ name, isLobbyOpen = true }) => {
     setErrorMsg('');
-    clientRef.current?.createRoom({ name });
+    clientRef.current?.createRoom({ name, isLobbyOpen });
   };
 
   const handleJoinRoom = ({ name, code }) => {
@@ -176,6 +178,7 @@ export function App() {
         <HomeScreen
           initialRoomCode={urlRoomParam}
           connected={connected}
+          activeLobbies={activeLobbies}
           errorMsg={errorMsg}
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
