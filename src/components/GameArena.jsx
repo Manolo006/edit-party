@@ -20,8 +20,7 @@ export function GameArena({ room, onSend }) {
       : room.tables[0]?.id;
 
   const [viewedTableId, setViewedTableId] = useState(myAssignedTableId);
-  const [inputText, setInputText] = useState('');
-  const [preTypeText, setPreTypeText] = useState('');
+  const [draftText, setDraftText] = useState('');
   const [shakeInput, setShakeInput] = useState(false);
 
   // Per-player recent speech/attempt bubbles: { [playerId]: { ev, expiresAt } }
@@ -30,9 +29,16 @@ export function GameArena({ room, onSend }) {
   const [pointerDeg, setPointerDeg] = useState(-90);
 
   const inputRef = useRef(null);
+  const draftRef = useRef('');
   const seenFeedIdsRef = useRef(new Set());
-  const prevActivePlayerRef = useRef(null);
+  const wasMyTurnRef = useRef(false);
+  const lastCategoryKeyRef = useRef('');
   const typingThrottleRef = useRef(0);
+
+  const updateDraft = (val) => {
+    draftRef.current = val;
+    setDraftText(val);
+  };
 
   // Tick every 400ms to expire temporary speech bubbles cleanly
   useEffect(() => {
@@ -81,24 +87,46 @@ export function GameArena({ room, onSend }) {
     );
   }, [activeTable?.category?.id, room.settings.customCategories]);
 
-  // Focus input & transfer pre-type draft when the reel lands on me
+  // Clear the input box immediately whenever the question/category changes (or on reel explosion before next category!)
   useEffect(() => {
-    if (!activeTable) return;
-    const prev = prevActivePlayerRef.current;
-    prevActivePlayerRef.current = activeTable.activePlayerId;
-
-    if (isMyTurn && prev !== me?.id) {
-      soundFX.playYourTurn(activeTable.heatLevel);
-      if (preTypeText.trim()) {
-        setInputText(preTypeText);
-        setPreTypeText('');
-        onSend({ type: 'game:typing', text: preTypeText });
-      } else {
-        setInputText('');
-      }
-      setTimeout(() => inputRef.current?.focus(), 30);
+    if (!activeTable || !isMyTable) return;
+    if (activeTable.status === 'reel_burned') {
+      if (draftRef.current) updateDraft('');
+      return;
     }
-  }, [isMyTurn, activeTable?.activePlayerId, activeTable?.status]);
+    const catKey = `${activeTable.id}_${activeTable.category?.id || ''}`;
+    if (activeTable.category?.id && lastCategoryKeyRef.current && lastCategoryKeyRef.current !== catKey) {
+      updateDraft('');
+    }
+    if (activeTable.category?.id) {
+      lastCategoryKeyRef.current = catKey;
+    }
+  }, [activeTable?.id, activeTable?.category?.id, activeTable?.status, isMyTable]);
+
+  // Keep the SAME unified draft when my turn begins — just focus and broadcast what's already typed!
+  useEffect(() => {
+    const becameMyTurn = isMyTurn && !wasMyTurnRef.current;
+    wasMyTurnRef.current = isMyTurn;
+
+    if (becameMyTurn && activeTable) {
+      soundFX.playYourTurn(activeTable.heatLevel);
+      if (draftRef.current.trim()) {
+        onSend({ type: 'game:typing', text: draftRef.current });
+      }
+      setTimeout(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
+      }, 20);
+    }
+  }, [isMyTurn, activeTable?.heatLevel, onSend]);
 
   // Process incoming feed items into floating speech bubbles above each player + soundFX!
   useEffect(() => {
@@ -192,23 +220,20 @@ export function GameArena({ room, onSend }) {
     });
   }, [activeTable?.activePlayerId, orderedSeats]);
 
-  // Live Autocomplete / Alias Expansion suggestion
-  const currentDraft = isMyTurn ? inputText : preTypeText;
+  // Live Autocomplete / Alias Expansion suggestion (uses the single unified draftText)
   const suggestion = useMemo(() => {
-    if (!currentDraft.trim() || !fullCategory) return null;
-    return getAutocompleteSuggestion(currentDraft, fullCategory, activeTable?.usedAnswerIds || []);
-  }, [currentDraft, fullCategory, activeTable?.usedAnswerIds]);
+    if (!draftText.trim() || !fullCategory) return null;
+    return getAutocompleteSuggestion(draftText, fullCategory, activeTable?.usedAnswerIds || []);
+  }, [draftText, fullCategory, activeTable?.usedAnswerIds]);
 
   const handleTypingChange = (val) => {
+    updateDraft(val);
     if (isMyTurn) {
-      setInputText(val);
       const now = Date.now();
       if (now - typingThrottleRef.current > 50) {
         typingThrottleRef.current = now;
         onSend({ type: 'game:typing', text: val });
       }
-    } else {
-      setPreTypeText(val);
     }
   };
 
@@ -216,7 +241,7 @@ export function GameArena({ room, onSend }) {
     const clean = String(valueToSend || '').trim();
     if (!clean || !isMyTurn) return;
     onSend({ type: 'game:submit', text: clean });
-    setInputText('');
+    updateDraft('');
   };
 
   const handleFormSubmit = (e) => {
@@ -227,9 +252,9 @@ export function GameArena({ room, onSend }) {
       !suggestion.alreadyUsed &&
       (suggestion.kind === 'prefix' || suggestion.kind === 'alias' || suggestion.kind === 'typo')
     ) {
-      submitFinalValue(suggestion.kind === 'alias' ? inputText : suggestion.canonical);
+      submitFinalValue(suggestion.kind === 'alias' ? draftText : suggestion.canonical);
     } else {
-      submitFinalValue(inputText);
+      submitFinalValue(draftText);
     }
   };
 
@@ -730,7 +755,8 @@ export function GameArena({ room, onSend }) {
                     if (isMyTurn) {
                       submitFinalValue(suggestion.canonical);
                     } else {
-                      setPreTypeText(suggestion.canonical);
+                      updateDraft(suggestion.canonical);
+                      inputRef.current?.focus();
                     }
                   }}
                   className="btn-cine btn-cine-sm"
@@ -775,7 +801,7 @@ export function GameArena({ room, onSend }) {
               ref={inputRef}
               type="text"
               className="cine-input"
-              value={isMyTurn ? inputText : preTypeText}
+              value={draftText}
               onChange={(e) => handleTypingChange(e.target.value)}
               onKeyDown={handleKeyDown}
               autoComplete="off"
@@ -784,7 +810,7 @@ export function GameArena({ room, onSend }) {
               placeholder={
                 isMyTurn
                   ? '🎬 SCRIVI ORA (es. risposta o sigla tipo r6, lol)...'
-                  : '💭 Prepara già la risposta per il tuo turno...'
+                  : '💭 Prepara già la risposta per questa domanda...'
               }
               style={{
                 border: 'none',
@@ -795,7 +821,7 @@ export function GameArena({ room, onSend }) {
             />
             <button
               type="submit"
-              disabled={!isMyTurn || !inputText.trim()}
+              disabled={!isMyTurn || !draftText.trim()}
               className={`btn-cine ${isMyTurn ? 'btn-cine-primary' : ''}`}
               style={{ padding: '9px 15px', flexShrink: 0 }}
             >
