@@ -309,7 +309,6 @@ export class GameManager {
 
     this.clearRoomBotTimers(room);
     room.tables.clear();
-    room.usedCategoryIds.clear();
     room.wildcardPlayerId = null;
     room.podium = null;
 

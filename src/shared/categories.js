@@ -2,6 +2,10 @@ import { POP_CULTURE_CATEGORIES } from './data/popCulture.js';
 import { GENERAL_KNOWLEDGE_CATEGORIES } from './data/generalKnowledge.js';
 import { DAILY_LIFE_CATEGORIES } from './data/dailyLife.js';
 import { EXTRA_CATEGORIES } from './data/extraCategories.js';
+import { MEGA_POP_CATEGORIES } from './data/megaPopPack.js';
+import { MEGA_WORLD_CATEGORIES } from './data/megaWorldPack.js';
+import { MEGA_LIFESTYLE_CATEGORIES } from './data/megaLifestylePack.js';
+import { MEGA_BONUS_CATEGORIES } from './data/megaBonusPack.js';
 
 export const QUALITY_TIERS = {
   1: {
@@ -94,6 +98,10 @@ const RAW_BUILTIN_CATEGORIES = [
   ...GENERAL_KNOWLEDGE_CATEGORIES,
   ...DAILY_LIFE_CATEGORIES,
   ...EXTRA_CATEGORIES,
+  ...MEGA_POP_CATEGORIES,
+  ...MEGA_WORLD_CATEGORIES,
+  ...MEGA_LIFESTYLE_CATEGORIES,
+  ...MEGA_BONUS_CATEGORIES,
 ];
 
 export const BUILTIN_CATEGORIES = RAW_BUILTIN_CATEGORIES.map((cat) => ({

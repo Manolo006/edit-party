@@ -57,6 +57,42 @@ function shuffle(arr) {
   return a;
 }
 
+const RECENT_CATS_STORAGE_KEY = 'editparty_recent_cats_v1';
+const MAX_RECENT_CATS_MEMORY = 55;
+
+function loadRecentCategoryHistory() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(RECENT_CATS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordCategoryInHistory(catId) {
+  try {
+    if (typeof localStorage === 'undefined' || !catId) return;
+    const prev = loadRecentCategoryHistory().filter((id) => id !== catId);
+    prev.push(catId);
+    while (prev.length > MAX_RECENT_CATS_MEMORY) prev.shift();
+    localStorage.setItem(RECENT_CATS_STORAGE_KEY, JSON.stringify(prev));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearCategoryHistory() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(RECENT_CATS_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export class GameCore {
   constructor({
     onStateChange,
@@ -111,7 +147,7 @@ export class GameCore {
         isLobbyOpen: isLobbyOpen !== false,
         geminiApiKey: '',
       },
-      usedCategoryIds: new Set(),
+      usedCategoryIds: new Set(loadRecentCategoryHistory()),
       tables: new Map(),
       wildcardPlayerId: null,
       finalIntroEndsAt: 0,
@@ -159,7 +195,7 @@ export class GameCore {
         isLobbyOpen: snap.settings?.isLobbyOpen !== false,
         geminiApiKey: '',
       },
-      usedCategoryIds: new Set(),
+      usedCategoryIds: new Set(loadRecentCategoryHistory()),
       tables: new Map(),
       wildcardPlayerId: snap.wildcardPlayerId || null,
       finalIntroEndsAt: Date.now() + (snap.finalIntroMsLeft || 0),
@@ -433,10 +469,12 @@ export class GameCore {
     let unused = pool.filter((c) => !room.usedCategoryIds.has(c.id));
     if (unused.length === 0) {
       room.usedCategoryIds.clear();
+      clearCategoryHistory();
       unused = pool;
     }
     const chosen = unused[randInt(0, unused.length - 1)];
     room.usedCategoryIds.add(chosen.id);
+    recordCategoryInHistory(chosen.id);
     return chosen;
   }
 
@@ -450,7 +488,6 @@ export class GameCore {
 
     this.clearRoomBotTimers(room);
     room.tables.clear();
-    room.usedCategoryIds.clear();
     room.wildcardPlayerId = null;
     room.podium = null;
 
