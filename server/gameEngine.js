@@ -454,11 +454,10 @@ export class GameManager {
   }
 
   rollRandomTurnFuseMs(passesInRound = 0) {
-    // Resets on EVERY pass to the next person with a genuinely random duration!
-    // Can roll fast & lethal or longer, and becomes progressively more unstable with each pass.
-    const tighten = Math.min(5200, passesInRound * 850);
-    const minMs = Math.max(3400, 5600 - Math.floor(tighten * 0.45));
-    const maxMs = Math.max(6200, 11800 - tighten);
+    // Generous, comfortable random window (11s-20s initially, never tighter than 7.5s-13.5s in long rallies)
+    const tighten = Math.min(6500, passesInRound * 700);
+    const minMs = Math.max(7500, 11000 - Math.floor(tighten * 0.5));
+    const maxMs = Math.max(13500, 20000 - tighten);
     return randInt(minMs, maxMs);
   }
 
@@ -920,17 +919,16 @@ export class GameManager {
     if (!activePlayer || !activePlayer.isBot) return;
 
     // Bots get noticeably slower as more answers are already taken in the round
-    const difficultyPenalty = Math.min(3800, table.passesInRound * 550);
-    const thinkDelay = randInt(1700, 3800) + difficultyPenalty;
+    const difficultyPenalty = Math.min(5500, table.passesInRound * 650);
+    const thinkDelay = randInt(2400, 5200) + difficultyPenalty;
 
     const startTimer = setTimeout(() => {
       room.botTimers.delete(startTimer);
       if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
 
-      // Realistic brain-freeze / mistake probability (rises from 30% up to 68% in rallies!)
-      const panicChance = Math.min(0.68, 0.30 + table.passesInRound * 0.08);
+      // Realistic brain-freeze / mistake probability
+      const panicChance = Math.min(0.72, 0.32 + table.passesInRound * 0.08);
       if (Math.random() < panicChance) {
-        // Either repeat an already-used answer by mistake OR type a funny panic guess!
         let blunderWord = FUNNY_WRONG_ATTEMPTS[randInt(0, FUNNY_WRONG_ATTEMPTS.length - 1)];
         if (table.usedAnswersList.length > 0 && Math.random() < 0.5) {
           blunderWord = table.usedAnswersList[randInt(0, table.usedAnswersList.length - 1)].canonical;
@@ -938,13 +936,12 @@ export class GameManager {
 
         this.animateBotTyping(room, table, activePlayer, blunderWord, () => {
           this.processSubmittedAnswer(room, table, activePlayer, blunderWord);
-          // 35% of the time when panicking, the bot truly blanks out (like a real person who doesn't know any more answers!)
-          if (Math.random() < 0.35) return;
+          if (Math.random() < 0.6) return;
           const retryTimer = setTimeout(() => {
             room.botTimers.delete(retryTimer);
             if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
             this.botPickAndTypeValid(room, table, activePlayer);
-          }, randInt(2400, 4800));
+          }, randInt(3500, 6800));
           room.botTimers.add(retryTimer);
         });
       } else {

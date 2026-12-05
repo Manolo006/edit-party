@@ -593,9 +593,10 @@ export class GameCore {
   }
 
   rollRandomTurnFuseMs(passesInRound = 0) {
-    const tighten = Math.min(5200, passesInRound * 850);
-    const minMs = Math.max(3400, 5600 - Math.floor(tighten * 0.45));
-    const maxMs = Math.max(6200, 11800 - tighten);
+    // Generous, comfortable random window (11s-20s initially, never tighter than 7.5s-13.5s in long rallies)
+    const tighten = Math.min(6500, passesInRound * 700);
+    const minMs = Math.max(7500, 11000 - Math.floor(tighten * 0.5));
+    const maxMs = Math.max(13500, 20000 - tighten);
     return randInt(minMs, maxMs);
   }
 
@@ -1053,14 +1054,14 @@ export class GameCore {
     const activePlayer = room.players.find((p) => p.id === table.activePlayerId);
     if (!activePlayer || !activePlayer.isBot) return;
 
-    const difficultyPenalty = Math.min(3800, table.passesInRound * 550);
-    const thinkDelay = randInt(1700, 3800) + difficultyPenalty;
+    const difficultyPenalty = Math.min(5500, table.passesInRound * 650);
+    const thinkDelay = randInt(2400, 5200) + difficultyPenalty;
 
     const startTimer = setTimeout(() => {
       room.botTimers.delete(startTimer);
       if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
 
-      const panicChance = Math.min(0.68, 0.3 + table.passesInRound * 0.08);
+      const panicChance = Math.min(0.72, 0.32 + table.passesInRound * 0.08);
       if (Math.random() < panicChance) {
         let blunderWord = FUNNY_WRONG_ATTEMPTS[randInt(0, FUNNY_WRONG_ATTEMPTS.length - 1)];
         if (table.usedAnswersList.length > 0 && Math.random() < 0.5) {
@@ -1070,12 +1071,13 @@ export class GameCore {
 
         this.animateBotTyping(room, table, activePlayer, blunderWord, () => {
           this.processSubmittedAnswer(room, table, activePlayer, blunderWord);
-          if (Math.random() < 0.35) return;
+          // 60% of the time when panicking, the bot stays stuck ("vuoto totale") until its turn expires
+          if (Math.random() < 0.6) return;
           const retryTimer = setTimeout(() => {
             room.botTimers.delete(retryTimer);
             if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
             this.botPickAndTypeValid(room, table, activePlayer);
-          }, randInt(2400, 4800));
+          }, randInt(3500, 6800));
           room.botTimers.add(retryTimer);
         });
       } else {
