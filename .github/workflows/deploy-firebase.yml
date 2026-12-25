@@ -1,9 +1,17 @@
-name: Deploy to Firebase Hosting (editparty.web.app)
+name: Deploy Edit Party to Firebase
 
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: editparty-production
+  cancel-in-progress: false
 
 jobs:
   build_and_deploy:
@@ -15,10 +23,31 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm test
       - run: npm run build
-      - uses: FirebaseExtended/action-hosting-deploy@v0
+      - name: Check deployment credentials
+        env:
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_EDITPARTY }}
+        run: |
+          if [ -z "$FIREBASE_CREDENTIALS" ]; then
+            echo '::error::Configure FIREBASE_SERVICE_ACCOUNT_EDITPARTY in GitHub Actions secrets before deploying.'
+            exit 1
+          fi
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
         with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_EDITPARTY }}
-          channelId: live
-          projectId: editparty
+          credentials_json: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_EDITPARTY }}'
+          project_id: editparty
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Verify anonymous sign-in is enabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          token=$(gcloud --quiet auth application-default print-access-token)
+          if ! curl --silent --show-error --fail --header "Authorization: Bearer $token" \
+            'https://identitytoolkit.googleapis.com/admin/v2/projects/editparty/config' | jq -e '.signIn.anonymous.enabled == true' >/dev/null; then
+            echo '::error::Verify Anonymous sign-in in Firebase Authentication and grant the deploy account firebaseauth.configs.get before deployment.'
+            exit 1
+          fi
+      - name: Deploy Firestore rules and Hosting
+        run: npx --yes firebase-tools@16.0.1 deploy --only firestore:rules,hosting --project editparty --non-interactive
