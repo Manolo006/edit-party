@@ -1,5 +1,7 @@
 import React from 'react';
 import { Trophy, Sparkles, Flame, RotateCcw, Award, Zap } from 'lucide-react';
+import { Stats } from './Profile.jsx';
+import { PlayerAvatar } from './PlayerAvatar.jsx';
 import { FilmReelSVG } from './FilmReelSVG.jsx';
 
 export function FinalIntroScreen({ room }) {
@@ -105,7 +107,7 @@ export function FinalIntroScreen({ room }) {
   );
 }
 
-export function PodiumScreen({ room, onSend }) {
+export function PodiumScreen({ room, onSend, result }) {
   const podium = room.podium;
   if (!podium) return null;
 
@@ -235,6 +237,8 @@ export function PodiumScreen({ room, onSend }) {
         <div className="sprocket-strip" />
       </div>
 
+      {result?.unsaved && <p role="alert">Il browser non ha potuto salvare le statistiche.</p>}
+      <Stats practice={room.practice} result={result} />
       {/* Full Leaderboard */}
       <div className="cine-panel">
         <div
@@ -248,7 +252,9 @@ export function PodiumScreen({ room, onSend }) {
           CLASSIFICA GENERALE QUALITÀ ({podium.leaderboard.length} GIOCATORI)
         </div>
         <div style={{ maxHeight: 340, overflowY: 'auto' }}>
-          {podium.leaderboard.map((row) => (
+          {podium.leaderboard.map((row) => {
+            const player = room.players.find(p => p.id === row.id);
+            return (
             <div
               key={row.id}
               style={{
@@ -272,6 +278,7 @@ export function PodiumScreen({ room, onSend }) {
                 >
                   #{row.rank}
                 </span>
+                {player && <PlayerAvatar avatarId={player.avatarId} pin={player.pin} isBot={player.isBot} size={25} />}
                 <span style={{ fontWeight: row.isChampion ? 700 : 500 }}>
                   {row.name} {row.isChampion ? '🏆' : ''}{' '}
                   {row.qualificationReason === 'wildcard' ? '⭐' : ''}
@@ -293,7 +300,7 @@ export function PodiumScreen({ room, onSend }) {
                 </strong>
               </div>
             </div>
-          ))}
+          ); })}
         </div>
       </div>
     </main>

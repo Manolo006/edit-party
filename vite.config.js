@@ -16,5 +16,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'transport', test: /webchannel-wrapper/, priority: 3 },
+            { name: 'firestore', test: /node_modules\/@firebase\/firestore\//, priority: 2 },
+            { name: 'firebase', test: /node_modules\/@firebase\//, priority: 1 },
+            { name: 'react', test: /node_modules\/(react|react-dom|scheduler)\// },
+            { name: 'categories', test: /src\/shared\/data\// },
+          ],
+        },
+      },
+    },
   },
 });

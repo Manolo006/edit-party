@@ -1,3 +1,4 @@
+import { STUDIO_CATEGORIES } from './data/studioPack.js';
 import { POP_CULTURE_CATEGORIES } from './data/popCulture.js';
 import { GENERAL_KNOWLEDGE_CATEGORIES } from './data/generalKnowledge.js';
 import { DAILY_LIFE_CATEGORIES } from './data/dailyLife.js';
@@ -102,6 +103,7 @@ const RAW_BUILTIN_CATEGORIES = [
   ...MEGA_WORLD_CATEGORIES,
   ...MEGA_LIFESTYLE_CATEGORIES,
   ...MEGA_BONUS_CATEGORIES,
+  ...STUDIO_CATEGORIES,
 ];
 
 export const BUILTIN_CATEGORIES = RAW_BUILTIN_CATEGORIES.map((cat) => ({
@@ -115,8 +117,24 @@ export const BUILTIN_CATEGORIES = RAW_BUILTIN_CATEGORIES.map((cat) => ({
 }));
 
 export const PACK_LABELS = {
+  studio: { id: 'studio', name: 'Cinema & Studio', icon: 'Clapperboard' },
   pop: { id: 'pop', name: 'Cultura Pop, Gaming & Cinema', icon: 'Film' },
   general: { id: 'general', name: 'Cultura Generale, Geo & Sport', icon: 'Globe' },
   daily: { id: 'daily', name: 'Brand, Cibo, Vita & Scuola', icon: 'Sparkles' },
   custom: { id: 'custom', name: 'Categorie Custom della Classe', icon: 'Clapperboard' },
 };
+
+export const DEFAULT_PACKS = Object.keys(PACK_LABELS);
+export const PACES = {
+  classic: { label: 'Classico', range: '11–20 s', factor: 1 },
+  sprint: { label: 'Sprint', range: '7–13 s', factor: 0.65 },
+  relax: { label: 'Relax', range: '16–30 s', factor: 1.5 },
+};
+
+export function selectedCategories(settings) {
+  const packs = new Set(settings.enabledPacks ?? DEFAULT_PACKS);
+  const excluded = new Set(settings.excludedIds);
+  return [...BUILTIN_CATEGORIES, ...(settings.customCategories || [])].filter(
+    (cat) => packs.has(cat.pack || 'custom') && !excluded.has(cat.id)
+  );
+}

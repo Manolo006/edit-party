@@ -7,14 +7,8 @@ import { FinalIntroScreen, PodiumScreen } from './components/FinalIntroAndPodium
 import { FirebaseRoomClient } from './firebase/firebaseMultiplayer.js';
 import { soundFX } from './utils/soundFX.js';
 
-function getOrCreateSessionId() {
-  let id = sessionStorage.getItem('editparty_session_v1');
-  if (!id) {
-    id = `sess_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
-    sessionStorage.setItem('editparty_session_v1', id);
-  }
-  return id;
-}
+import { recordResult, saveLook } from './shared/profile.js';
+import { getSessionId } from './firebase/session.js';
 
 function formatSmpte(secondsElapsed, frame) {
   const hrs = String(Math.floor(secondsElapsed / 3600)).padStart(2, '0');
@@ -25,8 +19,9 @@ function formatSmpte(secondsElapsed, frame) {
 }
 
 export function App() {
-  const [sessionId] = useState(getOrCreateSessionId);
-  const [connected, setConnected] = useState(true);
+  const [practiceName, setPracticeName] = useState('');
+  const [connected, setConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [room, setRoom] = useState(null);
   const [activeLobbies, setActiveLobbies] = useState([]);
   const [idleStatus, setIdleStatus] = useState(null);
@@ -35,6 +30,26 @@ export function App() {
   const [timecodeStr, setTimecodeStr] = useState('01:00:00:00');
 
   const clientRef = useRef(null);
+  const [result, setResult] = useState(null);
+  const [notice, setNotice] = useState('');
+  const lastHost = useRef(null);
+  const me = room?.players.find(p => p.id === room.meId);
+  const host = room?.players.find(p => p.isHost);
+  useEffect(() => {
+    if (me && !me.isBot) saveLook(me);
+  }, [me?.avatarId, me?.pin]);
+  useEffect(() => {
+    if (host && lastHost.current && lastHost.current !== host.id) {
+      setNotice(room.isHost ? 'Sei il nuovo Regista' : 'Nuovo Regista · ' + host.name);
+    }
+    lastHost.current = host?.id;
+    if (!room) setNotice('');
+  }, [host?.id]);
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = setTimeout(() => setNotice(''), 4500);
+    return () => clearTimeout(timeout);
+  }, [notice]);
 
   const urlRoomParam =
     typeof window !== 'undefined'
@@ -55,60 +70,80 @@ export function App() {
 
   // Initialize Firebase Real-Time Multiplayer Client
   useEffect(() => {
-    const client = new FirebaseRoomClient({
-      sessionId,
-      onConnectionChange: (isOk) => setConnected(isOk),
-      onLobbiesUpdate: (lobbies) => setActiveLobbies(lobbies),
-      onIdleStatusUpdate: (st) => setIdleStatus(st),
-      onRoomUpdate: (nextRoom) => {
-        setRoom(nextRoom);
-        if (nextRoom?.code) {
-          setErrorMsg('');
-          sessionStorage.setItem('editparty_active_room', nextRoom.code);
-        } else {
+    let disposed = false;
+    const practice = Boolean(practiceName);
+    setConnected(false);
+    setActiveLobbies([]);
+    setErrorMsg('');
+    if (!practice && import.meta.env.MODE === 'offline') return;
+    const init = async () => {
+      const sessionId = practice ? 'local' : await getSessionId();
+      if (disposed) return;
+      const client = new FirebaseRoomClient({
+        sessionId, practice,
+        onConnectionChange: setConnected,
+        onLobbiesUpdate: setActiveLobbies,
+        onIdleStatusUpdate: setIdleStatus,
+        onRoomUpdate(nextRoom) {
+          if (disposed) return;
+          if (nextRoom?.phase === 'podium') setResult(recordResult(nextRoom));
+          else setResult(null);
+          setRoom(nextRoom);
+          setBusy(false);
+          if (nextRoom?.code) {
+            setErrorMsg('');
+            if (!practice) sessionStorage.setItem('editparty_active_room', nextRoom.code);
+          } else {
+            sessionStorage.removeItem('editparty_active_room');
+          }
+        },
+        onError(msg) {
+          if (disposed) return;
+          setBusy(false);
+          setErrorMsg(msg || 'Errore di connessione.');
           sessionStorage.removeItem('editparty_active_room');
-        }
-      },
-      onError: (msg) => {
-        setErrorMsg(msg || 'Errore di connessione.');
-        if (msg && msg.includes('non trovata')) {
-          sessionStorage.removeItem('editparty_active_room');
-        }
-      },
-    });
-
-    clientRef.current = client;
-
-    // Auto-rejoin active room on page refresh
-    const savedRoom = sessionStorage.getItem('editparty_active_room');
-    const savedName = localStorage.getItem('editparty_name');
-    if (savedRoom && savedName) {
-      client.joinRoom({ code: savedRoom, name: savedName });
-    }
-
-    return () => {
-      client.destroy();
+        },
+      });
+      clientRef.current = client;
+      if (practice) return client.startPractice(practiceName);
+      const savedRoom = sessionStorage.getItem('editparty_active_room');
+      const savedName = localStorage.getItem('editparty_name');
+      if (savedRoom && savedName) {
+        setBusy(true);
+        await client.joinRoom({ code: savedRoom, name: savedName });
+      }
     };
-  }, [sessionId]);
+    init().catch(() => {
+      if (!disposed) {
+        setBusy(false);
+        setErrorMsg('Multiplayer non disponibile. Ricarica la pagina o allenati con i bot.');
+      }
+    });
+    return () => {
+      disposed = true;
+      clientRef.current?.destroy();
+      clientRef.current = null;
+    };
+  }, [practiceName]);
 
   const sendAction = useCallback((payload) => {
-    clientRef.current?.send(payload);
+    clientRef.current?.send(payload).catch(() => setErrorMsg('Azione non inviata. Riprova.'));
   }, []);
 
-  const handleCreateRoom = ({ name, isLobbyOpen = true }) => {
+  const openRoom = (method, options) => {
+    if (busy || !connected || !clientRef.current) return;
     setErrorMsg('');
-    clientRef.current?.createRoom({ name, isLobbyOpen });
+    setBusy(true);
+    clientRef.current[method](options);
   };
 
-  const handleJoinRoom = ({ name, code }) => {
-    setErrorMsg('');
-    clientRef.current?.joinRoom({ name, code });
-  };
-
-  const handleLeaveRoom = () => {
-    clientRef.current?.leaveRoom();
+  const handleLeaveRoom = async () => {
+    setBusy(true);
+    await clientRef.current?.leaveRoom();
     sessionStorage.removeItem('editparty_active_room');
     setRoom(null);
+    setPracticeName('');
+    setBusy(false);
     if (window.location.search.includes('room=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
@@ -140,7 +175,7 @@ export function App() {
                 border: '1px solid rgba(251, 191, 36, 0.35)',
               }}
             >
-              {room.code}
+              {room.privateRoom ? '🔒' : room.code}
             </span>
           )}
         </div>
@@ -153,7 +188,7 @@ export function App() {
           <button
             type="button"
             onClick={toggleMute}
-            className="btn-cine btn-cine-sm"
+            className="btn-cine btn-cine-sm sound-switch"
             style={{ padding: '5px 9px' }}
             title={muted ? 'Audio disattivato (Modalità Lezione)' : 'Audio Studio attivo'}
           >
@@ -165,7 +200,12 @@ export function App() {
             <span style={{ fontSize: '0.72rem' }}>{muted ? 'MUTO' : 'AUDIO'}</span>
           </button>
 
-          <span
+          {room && !practiceName && room.phase !== 'lobby' &&
+            <button type="button" className="btn-cine btn-cine-sm" disabled={busy}
+              onClick={() => { if (window.confirm('Vuoi uscire dalla stanza?')) handleLeaveRoom(); }}>Esci</button>}
+          {practiceName ? (room?.phase !== 'lobby' &&
+            <button type="button" className="btn-cine btn-cine-sm" onClick={handleLeaveRoom}>Fine prova</button>
+          ) : import.meta.env.MODE !== 'offline' && <span
             title={connected ? 'Firebase Cloud attivo' : 'Riconnessione...'}
             style={{
               display: 'inline-flex',
@@ -174,18 +214,24 @@ export function App() {
             }}
           >
             {connected ? <Wifi size={15} /> : <WifiOff size={15} />}
-          </span>
+          </span>}
         </div>
       </header>
+      {notice && <div className="connection-note" role="status">{notice}</div>}
+      {busy && <div className="connection-note" role="status">Attendi la conferma della sala…</div>}
+      {room && (errorMsg || (!connected && !practiceName)) &&
+        <div className="connection-note" role="alert">{errorMsg || 'Connessione interrotta. Verifica la rete.'}</div>}
 
       {!room ? (
         <HomeScreen
           initialRoomCode={urlRoomParam}
-          connected={connected}
+          connected={connected && !busy}
+          busy={busy}
           activeLobbies={activeLobbies}
           errorMsg={errorMsg}
-          onCreateRoom={handleCreateRoom}
-          onJoinRoom={handleJoinRoom}
+          onCreateRoom={opts => openRoom('createRoom', opts)}
+          onJoinRoom={opts => openRoom('joinRoom', opts)}
+          onPractice={setPracticeName}
         />
       ) : room.phase === 'lobby' ? (
         <LobbyScreen
@@ -199,7 +245,7 @@ export function App() {
       ) : room.phase === 'final_intro' ? (
         <FinalIntroScreen room={room} />
       ) : room.phase === 'podium' ? (
-        <PodiumScreen room={room} onSend={sendAction} />
+        <PodiumScreen result={result} room={room} onSend={sendAction} />
       ) : (
         <GameArena room={room} onSend={sendAction} />
       )}

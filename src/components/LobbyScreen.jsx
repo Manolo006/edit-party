@@ -16,7 +16,11 @@ import {
   LockOpen,
   X,
 } from 'lucide-react';
-import { PACK_LABELS } from '../shared/categories.js';
+import { parseCustomAnswers } from '../shared/validator.js';
+import { Wardrobe } from './Profile.jsx';
+import { PlayerAvatar } from './PlayerAvatar.jsx';
+import { MatchSettings } from './MatchSettings.jsx';
+import { selectedCategories } from '../shared/categories.js';
 
 function formatCountdownMmSs(ms) {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -64,21 +68,10 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
     });
   };
 
-  const togglePack = (packId) => {
-    if (!room.isHost) return;
-    const curr = new Set(room.settings.enabledPacks);
-    if (curr.has(packId)) {
-      if (curr.size <= 1) return; // keep at least 1 pack active
-      curr.delete(packId);
-    } else {
-      curr.add(packId);
-    }
-    onSend({ type: 'lobby:settings', settings: { enabledPacks: Array.from(curr) } });
-  };
-
+  const customInvalid = customMode === 'dictionary' && parseCustomAnswers(customItems).length < 2;
   const handleAddCustom = (e) => {
     e.preventDefault();
-    if (!customTitle.trim()) return;
+    if (!customTitle.trim() || customInvalid) return;
     onSend({
       type: 'lobby:add_custom_category',
       category: {
@@ -158,19 +151,19 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 letterSpacing: '0.12em',
               }}
             >
-              CODICE CIAK STANZA • ENTRATA RAPIDA DA BROWSER
+              {room.practice ? 'ALLENAMENTO LOCALE • SOLO TU E I BOT' : room.privateRoom ? '🔒 PRIVATA • CONDIVIDI SOLO CON GLI INVITATI' : 'CODICE CIAK STANZA • ENTRATA RAPIDA DA BROWSER'}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 2 }}>
               <span
                 style={{
                   fontFamily: 'var(--font-mono)',
-                  fontSize: '2.25rem',
+                  fontSize: room.privateRoom ? 'clamp(1rem, 4.5vw, 1.55rem)' : '2.25rem',
                   fontWeight: 700,
                   letterSpacing: '0.2em',
                   color: 'var(--cine-amber)',
                 }}
               >
-                {room.code}
+                {room.practice ? 'PROVA' : room.code}
               </span>
               <span
                 style={{
@@ -181,7 +174,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
               >
                 {playerCount}/{room.maxPlayers} in sala
               </span>
-              <span
+              {!room.practice && <span
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -215,7 +208,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                     <Lock size={11} /> LOBBY CHIUSA
                   </>
                 )}
-              </span>
+              </span>}
               {idleStatus && (
                 <span
                   title="Chiusura automatica se nessuno avvia la partita entro 30 minuti"
@@ -246,6 +239,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {!room.practice && <>
             {room.isHost && (
               <button
                 type="button"
@@ -269,7 +263,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 title={
                   room.settings?.isLobbyOpen !== false
                     ? 'Clicca per chiudere la lobby a nuovi ingressi'
-                    : 'Clicca per riaprire la lobby e renderla collegabile a tutti'
+                    : 'Riapri gli ingressi nella stanza'
                 }
               >
                 {room.settings?.isLobbyOpen !== false ? (
@@ -294,6 +288,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
             >
               <QrCode size={15} /> QR CODE
             </button>
+            </>}
             <button type="button" onClick={onLeave} className="btn-cine btn-cine-sm" title="Esci dalla stanza">
               <LogOut size={15} /> ESCI
             </button>
@@ -349,6 +344,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
         )}
       </div>
 
+      <Wardrobe room={room} onSend={onSend} />
       {/* Tournament Format Summary Strip */}
       <div
         className="cine-panel"
@@ -409,7 +405,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
           gap: 14,
           alignItems: 'start',
         }}
@@ -492,24 +488,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                  <span
-                    style={{
-                      fontFamily: 'var(--font-mono)',
-                      fontSize: '0.68rem',
-                      color: 'var(--text-muted)',
-                    }}
-                  >
-                    {String(idx + 1).padStart(2, '0')}
-                  </span>
-                  <span
-                    style={{
-                      width: 9,
-                      height: 9,
-                      borderRadius: '50%',
-                      background: p.color,
-                      flexShrink: 0,
-                    }}
-                  />
+                  <PlayerAvatar avatarId={p.avatarId} pin={p.pin} isBot={p.isBot} size={29} />
                   <span
                     style={{
                       fontSize: '0.84rem',
@@ -559,9 +538,9 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
               <Sliders size={17} color="var(--cine-cyan)" />
-              PACCHETTI CATEGORIE & CUSTOM
+              REGOLE E CATEGORIE
             </div>
-            {room.isHost && (
+            {room.isHost && import.meta.env.MODE !== 'offline' && (
               <button
                 type="button"
                 onClick={() => setShowAiModal(true)}
@@ -577,38 +556,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
           </div>
 
           <div style={{ padding: 14 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
-              {['pop', 'general', 'daily'].map((packKey) => {
-                const active = room.settings.enabledPacks.includes(packKey);
-                return (
-                  <button
-                    key={packKey}
-                    type="button"
-                    disabled={!room.isHost}
-                    onClick={() => togglePack(packKey)}
-                    className="btn-cine"
-                    style={{
-                      justifyContent: 'space-between',
-                      padding: '10px 12px',
-                      background: active ? 'rgba(56, 189, 248, 0.1)' : 'var(--bg-input)',
-                      borderColor: active ? 'rgba(56, 189, 248, 0.45)' : 'var(--border-subtle)',
-                      opacity: 1,
-                    }}
-                  >
-                    <span style={{ fontSize: '0.86rem' }}>{PACK_LABELS[packKey].name}</span>
-                    <span
-                      className="q-badge"
-                      style={{
-                        background: active ? 'rgba(52, 211, 153, 0.2)' : 'rgba(255,255,255,0.06)',
-                        color: active ? '#6ee7b7' : 'var(--text-muted)',
-                      }}
-                    >
-                      {active ? 'ATTIVO' : 'OFF'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <MatchSettings room={room} onSend={onSend} />
 
             {/* Custom Classroom Categories */}
             <div
@@ -630,6 +578,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 </span>
                 <button
                   type="button"
+                  disabled={room.settings.customCategories.length >= 20}
                   onClick={() => setShowCustomModal(true)}
                   className="btn-cine btn-cine-amber btn-cine-sm"
                 >
@@ -691,7 +640,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
               {room.isHost ? (
                 <button
                   type="button"
-                  disabled={playerCount < 2}
+                  disabled={playerCount < 2 || !selectedCategories(room.settings).length}
                   onClick={() => onSend({ type: 'game:start' })}
                   className="btn-cine btn-cine-primary"
                   style={{ width: '100%', padding: '14px 18px', fontSize: '1.06rem' }}
@@ -765,6 +714,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 type="text"
                 className="cine-input"
                 placeholder="Es. Prof della nostra scuola / Meme della classe"
+                maxLength={70}
                 value={customTitle}
                 onChange={(e) => setCustomTitle(e.target.value)}
                 required
@@ -799,12 +749,13 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
               {customMode === 'dictionary' ? (
                 <div style={{ marginBottom: 12 }}>
                   <label style={{ display: 'block', fontSize: '0.76rem', color: 'var(--text-secondary)', marginBottom: 4 }}>
-                    Risposte valide separate da virgola (metti <code>*</code> alla fine per risposte 8K WOW!)
+                    Da 2 a 100 risposte separate da virgola (metti <code>*</code> alla fine per risposte 8K WOW!)
                   </label>
                   <textarea
                     className="cine-input"
                     rows={4}
                     placeholder="Rossi, Bianchi, Verdi*, Preside*"
+                    maxLength={3000}
                     value={customItems}
                     onChange={(e) => setCustomItems(e.target.value)}
                     required
@@ -817,7 +768,8 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
                 </p>
               )}
 
-              <button type="submit" className="btn-cine btn-cine-primary" style={{ width: '100%' }}>
+              {customInvalid && <p role="status">Inserisci almeno due risposte diverse.</p>}
+              <button type="submit" disabled={customInvalid} className="btn-cine btn-cine-primary"  style={{ width: '100%' }}>
                 SALVA CATEGORIA NEL SET
               </button>
             </form>
@@ -847,8 +799,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
               </button>
             </div>
             <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              Il gioco include già migliaia di risposte, sigle e auto-correzione offline. Se inserisci una chiave{' '}
-              <code>GEMINI_API_KEY</code>, l&apos;AI validerà in tempo reale anche risposte fuori dizionario e categorie custom!
+              Se attivi Gemini, il browser del Regista invierà a Google le risposte fuori dizionario e quelle libere con la categoria. La chiave viene tenuta in memoria fino al ricaricamento. Lascia il campo vuoto per disattivare.
             </p>
             <input
               type="password"
@@ -862,6 +813,7 @@ export function LobbyScreen({ room, lanIp, idleStatus = null, onAlivePing, onSen
               type="button"
               onClick={() => {
                 onSend({ type: 'lobby:settings', settings: { geminiApiKey: apiKeyInput } });
+                setApiKeyInput('');
                 setShowAiModal(false);
               }}
               className="btn-cine btn-cine-primary"

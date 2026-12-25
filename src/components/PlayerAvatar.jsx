@@ -1,4 +1,11 @@
-import React from 'react';
+import React, { useId } from 'react';
+import { PINS, validAvatar } from '../shared/roomOptions.js';
+
+const looks = [
+  ['#ff7848','#ffdbb6','#542d20'], ['#38d5e9','#af6948','#211814'],
+  ['#d29aff','#f2bb91','#963d25'], ['#72e5ae','#81442e','#2a1c24'],
+  ['#ffd66e','#edac79','#593f6b'],
+];
 
 function hashStr(str = '') {
   let h = 0;
@@ -9,11 +16,12 @@ function hashStr(str = '') {
 }
 
 /**
- * Custom illustrated Cinema Studio avatars (8 distinct human crew archetypes + Cinema Bot).
+ * Custom illustrated Cinema Studio avatars (6 crew archetypes in 5 palettes + numbered Cinema Bots).
  */
 export function PlayerAvatar({
   name = 'Player',
   color = '#ff4d29',
+  avatarId, pin = 0,
   isBot = false,
   isActive = false,
   isEliminated = false,
@@ -22,7 +30,11 @@ export function PlayerAvatar({
   lifeProgressPct = 0,
   size = 56,
 }) {
-  const variant = hashStr(name) % 6;
+  const portrait = validAvatar(avatarId) ? avatarId : hashStr(name) % 6;
+  const variant = portrait % 6;
+  const [accent, skin, hair] = looks[Math.floor(portrait / 6)];
+  const gradient = useId();
+  if (validAvatar(avatarId)) color = accent;
   const ringColor = isBurnedNow
     ? '#ef4444'
     : isActive
@@ -95,13 +107,13 @@ export function PlayerAvatar({
         style={{ borderRadius: '50%', display: 'block', background: '#13161e' }}
       >
         <defs>
-          <radialGradient id={`bg_${ variant }_${ isBot ? 'b' : 'h' }`} cx="50%" cy="35%" r="70%">
+          <radialGradient id={gradient} cx="50%" cy="35%" r="70%">
             <stop offset="0%" stopColor={color} stopOpacity="0.38" />
             <stop offset="100%" stopColor="#10131a" stopOpacity="1" />
           </radialGradient>
         </defs>
 
-        <circle cx="32" cy="32" r="32" fill={`url(#bg_${ variant }_${ isBot ? 'b' : 'h' })`} />
+        <circle cx="32" cy="32" r="32" fill={`url(#${gradient})`} />
 
         {isBot ? (
           /* Cute Cinema Camera-Bot Avatar */
@@ -117,8 +129,8 @@ export function PlayerAvatar({
             <rect x="21" y="23" width="22" height="9" rx="4" fill="#0b0d12" />
             <circle cx="27" cy="27.5" r="2.8" fill={color} />
             <circle cx="37" cy="27.5" r="2.8" fill={color} />
-            {/* Mouth grille */}
-            <line x1="26" y1="36" x2="38" y2="36" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" />
+            <text x="32" y="39" textAnchor="middle" fill="#fff" fontSize="8" fontWeight="bold">{portrait + 1}</text>
+
           </g>
         ) : (
           /* Stylized Cinema Crew Human Portrait */
@@ -127,7 +139,7 @@ export function PlayerAvatar({
             <path d="M12 62 C12 46, 52 46, 52 62" fill={color} fillOpacity="0.85" />
             <path d="M22 48 L32 56 L42 48" fill="none" stroke="#0d0f14" strokeWidth="2" strokeOpacity="0.45" />
             {/* Head */}
-            <circle cx="32" cy="29" r="12.5" fill="#f3d2b3" />
+            <circle cx="32" cy="29" r="12.5" fill={skin} />
 
             {/* Accessories / Hair by variant */}
             {variant === 0 && (
@@ -149,7 +161,7 @@ export function PlayerAvatar({
             {variant === 2 && (
               /* Cinema Star Shades + Wavy Hair */
               <g>
-                <path d="M19 25 C19 13, 45 13, 45 25 C41 20, 23 20, 19 25 Z" fill="#3f271d" />
+                <path d="M19 25 C19 13, 45 13, 45 25 C41 20, 23 20, 19 25 Z" fill={hair} />
                 <rect x="21" y="26" width="9" height="6" rx="2" fill="#090b10" stroke={color} strokeWidth="1.4" />
                 <rect x="34" y="26" width="9" height="6" rx="2" fill="#090b10" stroke={color} strokeWidth="1.4" />
                 <line x1="30" y1="28" x2="34" y2="28" stroke={color} strokeWidth="1.4" />
@@ -172,9 +184,9 @@ export function PlayerAvatar({
             {variant === 5 && (
               /* Classic Curly / Editorial Hair */
               <g>
-                <circle cx="22" cy="21" r="5" fill="#292524" />
-                <circle cx="32" cy="18" r="5.5" fill="#292524" />
-                <circle cx="42" cy="21" r="5" fill="#292524" />
+                <circle cx="22" cy="21" r="5" fill={hair} />
+                <circle cx="32" cy="18" r="5.5" fill={hair} />
+                <circle cx="42" cy="21" r="5" fill={hair} />
               </g>
             )}
 
@@ -211,6 +223,7 @@ export function PlayerAvatar({
         )}
       </svg>
 
+      {PINS[pin] && <span className="pin-badge" style={{ fontSize: Math.round(size * .34) }}>{PINS[pin]}</span>}
       {isBurnedNow && (
         <span className="avatar-explosion-badge" aria-hidden="true">
           💥

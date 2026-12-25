@@ -1,10 +1,99 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /rooms/{roomCode} {
-      allow read, write: if true;
-      match /{document=**} {
-        allow read, write: if true;
+    function signedIn() { return request.auth != null; }
+    function room(code) {
+      return get(/databases/$(database)/documents/rooms/$(code)).data;
+    }
+    function host(code) {
+      return signedIn() && room(code).hostSessionId == request.auth.uid;
+    }
+    function member(data) {
+      return signedIn() && request.auth.uid in data.memberIds;
+    }
+    function accepting(data) {
+      return data.phase == "lobby" && data.settings.isLobbyOpen == true;
+    }
+
+    match /roomDirectory/{code} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && (getAfter(/databases/$(database)/documents/rooms/$(code)).data.hostSessionId == request.auth.uid
+            || host(code))
+        && code.matches('^[A-Z0-9]{4}$')
+        && request.resource.data.code == code
+        && request.resource.data.hostName is string && request.resource.data.hostName.size() <= 18
+        && request.resource.data.hostColor is string && request.resource.data.hostColor.size() <= 16
+        && request.resource.data.isOpen is bool && request.resource.data.updatedAt is int
+        && request.resource.data.statusLabel is string && request.resource.data.statusLabel.size() <= 40
+        && request.resource.data.playerCount is int && request.resource.data.playerCount <= 30
+        && request.resource.data.humanCount is int && request.resource.data.botCount is int
+        && request.resource.data.maxPlayers == 30
+        && request.resource.data.keys().hasOnly([
+          'code', 'hostName', 'hostColor', 'playerCount', 'humanCount', 'botCount',
+          'maxPlayers', 'phase', 'isOpen', 'status', 'statusLabel', 'createdAt',
+          'lobbyOpenedAt', 'updatedAt'
+        ]);
+      allow delete: if host(code);
+    }
+
+    match /rooms/{code} {
+      function validRoom(data) {
+        return code.matches('^([A-Z0-9]{4}|[A-Z2-9]{12})$') && data.code == code
+          && data.players is list && data.players.size() <= 30
+          && data.memberIds is map && data.hostSessionId in data.memberIds
+          && data.phase in ['lobby', 'groups', 'final_intro', 'final', 'podium']
+          && !('geminiApiKey' in data.settings);
+      }
+      allow get: if signedIn() && (resource == null || member(resource.data) || accepting(resource.data));
+      allow create: if signedIn() && request.resource.data.hostSessionId == request.auth.uid
+        && validRoom(request.resource.data);
+      function takeover(before, after) {
+        let rank = before.successorOrder[request.auth.uid];
+        return member(before) && rank is int && rank >= 0
+          && after.hostSessionId == request.auth.uid
+          && before.hostSessionId != request.auth.uid
+          && after.diff(before).affectedKeys().hasOnly(['hostSessionId', 'hostBeat'])
+          && after.hostBeat == request.time
+          && request.time >= before.hostBeat + duration.value(30 + 3 * rank, 's');
+      }
+      allow update: if signedIn() && validRoom(request.resource.data)
+        && ((host(code) && request.resource.data.hostSessionId in resource.data.memberIds)
+            || takeover(resource.data, request.resource.data));
+      allow delete: if host(code);
+
+      match /actions/{action} {
+        function validAction(a, r) {
+          return a.sessionId == request.auth.uid && a.ts is int
+            && a.keys().hasOnly(['sessionId', 'ts', 'type', 'name', 'text', 'turnId', 'clipId', 'category', 'avatarId', 'pin'])
+            && ((a.type == 'room:join' && (accepting(r) || member(r))
+                  && a.name is string && a.name.size() <= 18)
+              || (member(r) && (
+                a.type in ['room:leave', 'lobby:ping']
+                || (a.type == 'lobby:avatar' && r.phase == 'lobby'
+                    && a.avatarId is int && a.avatarId >= 0 && a.avatarId < 30
+                    && a.pin is int && a.pin >= 0 && a.pin < 8)
+                || (a.type == 'game:contest' && a.clipId is string)
+                || (a.type == 'game:submit' && a.turnId is string && a.text is string && a.text.size() <= 60)
+                || (a.type == 'lobby:add_custom_category' && r.phase == 'lobby'
+                    && a.category.title is string && a.category.title.size() <= 70
+                    && a.category.mode in ['free', 'dictionary']
+                    && a.category.rawItemsText is string && a.category.rawItemsText.size() <= 3000)
+              )));
+        }
+        allow create: if signedIn() && validAction(request.resource.data, room(code));
+        allow read, delete: if host(code);
+      }
+
+      match /typing/{table} {
+        allow read: if member(room(code)) || (signedIn() && accepting(room(code)));
+        allow create, update: if member(room(code))
+          && table in ['G1','G2','G3','G4','FINAL']
+          && request.resource.data.keys().hasOnly(['playerId','text','updatedAt'])
+          && request.resource.data.updatedAt is int
+          && request.resource.data.text is string && request.resource.data.text.size() <= 48
+          && (host(code) || request.resource.data.playerId == room(code).memberIds[request.auth.uid]);
+        allow delete: if host(code);
       }
     }
   }

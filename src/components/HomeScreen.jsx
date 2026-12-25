@@ -10,20 +10,25 @@ import {
   LockOpen,
   Radio,
 } from 'lucide-react';
+import { validCode } from '../shared/roomOptions.js';
+import { Stats } from './Profile.jsx';
 import { FilmReelSVG } from './FilmReelSVG.jsx';
 
 export function HomeScreen({
   initialRoomCode = '',
   connected,
+  busy,
   activeLobbies = [],
   errorMsg,
+  onPractice,
   onCreateRoom,
   onJoinRoom,
 }) {
   const [name, setName] = useState(() => localStorage.getItem('editparty_name') || '');
   const [joinCode, setJoinCode] = useState(initialRoomCode.toUpperCase());
-  const [mode, setMode] = useState(initialRoomCode ? 'join' : 'join');
+  const [mode, setMode] = useState('join');
   const [createLobbyOpen, setCreateLobbyOpen] = useState(true);
+  const [privateRoom, setPrivateRoom] = useState(false);
   const [localHint, setLocalHint] = useState('');
 
   const nameInputRef = useRef(null);
@@ -41,7 +46,7 @@ export function HomeScreen({
       nameInputRef.current?.focus();
       return;
     }
-    if (joinCode.trim().length < 3) return;
+    if (!validCode(joinCode.trim())) return;
     onJoinRoom({ name: name.trim(), code: joinCode.trim().toUpperCase() });
   };
 
@@ -52,7 +57,7 @@ export function HomeScreen({
       nameInputRef.current?.focus();
       return;
     }
-    onCreateRoom({ name: name.trim(), isLobbyOpen: createLobbyOpen });
+    onCreateRoom({ name: name.trim(), isLobbyOpen: createLobbyOpen, privateRoom });
   };
 
   const handleQuickJoinLobby = (lobby) => {
@@ -67,6 +72,25 @@ export function HomeScreen({
     setLocalHint('');
     onJoinRoom({ name: name.trim(), code: lobby.code });
   };
+
+  if (import.meta.env.MODE === 'offline') {
+    return (
+      <main className="offline-home">
+        <div className="cine-panel">
+          <div className="clapper-stripes" />
+          <form onSubmit={e => { e.preventDefault(); onPractice(name.trim() || 'Editor'); }}>
+            <FilmReelSVG heatLevel={1} size={80} />
+            <h1>EDIT <span style={{ color: 'var(--cine-red)' }}>PARTY</span></h1>
+            <p>Allenamento offline · 110 categorie</p>
+            <p>Passa la bobina con una risposta valida. Se il tempo scade, perdi una vita. Vince chi resta in gioco.</p>
+            <input maxLength={16} aria-label="Il tuo nome" className="cine-input" placeholder="Il tuo nome" value={name} onChange={e => saveName(e.target.value)} />
+            <button type="submit" className="btn-cine btn-cine-primary"><Zap size={16}/> Allenamento con i bot</button>
+          </form>
+          <Stats />
+        </div>
+      </main>
+    );
+  }
 
   const openCount = activeLobbies.filter((l) => l.isOpen).length;
 
@@ -533,20 +557,20 @@ export function HomeScreen({
                         textTransform: 'uppercase',
                       }}
                     >
-                      OPPURE ENTRA CON CODICE CIAK (4 CARATTERI)
+                      CODICE CIAK (4 CARATTERI) O INVITO PRIVATO (12)
                     </label>
                     <input
                       type="text"
                       className="cine-input"
                       placeholder="ABCD"
-                      maxLength={4}
+                      maxLength={12}
                       value={joinCode}
                       onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                       style={{
                         fontFamily: 'var(--font-mono)',
                         fontSize: '1.3rem',
                         fontWeight: 700,
-                        letterSpacing: '0.28em',
+                        letterSpacing: joinCode.length > 4 ? '0.075em' : '0.28em',
                         textAlign: 'center',
                         textTransform: 'uppercase',
                       }}
@@ -567,7 +591,11 @@ export function HomeScreen({
                       textTransform: 'uppercase',
                     }}
                   >
-                    STATO ACCESSO LOBBY
+                    ACCESSO ALLA STANZA
+                  </label>
+                  <label className="private-check">
+                    <input type="checkbox" checked={privateRoom} onChange={e => setPrivateRoom(e.target.checked)} />
+                    Stanza privata · solo su invito
                   </label>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                     <button
@@ -615,7 +643,9 @@ export function HomeScreen({
                       lineHeight: 1.4,
                     }}
                   >
-                    {createLobbyOpen
+                    {privateRoom
+                      ? (createLobbyOpen ? 'Stanza nascosta. Chi ha il codice di 12 caratteri, il link o il QR può entrare.' : 'Stanza nascosta e chiusa. Aprila dalla sala per accettare gli inviti.')
+                      : createLobbyOpen
                       ? 'Tutti vedranno il tuo set come APERTO e potranno collegarsi con un clic finché non avvii la partita.'
                       : 'La lobby nascerà CHIUSA: comparirà bloccata finché non deciderai di aprirla dalla sala.'}
                   </div>
@@ -624,7 +654,7 @@ export function HomeScreen({
 
               <button
                 type="submit"
-                disabled={!connected || !name.trim() || (mode === 'join' && joinCode.trim().length < 4)}
+                disabled={!connected || !name.trim() || (mode === 'join' && !validCode(joinCode.trim()))}
                 className="btn-cine btn-cine-primary"
                 style={{ width: '100%', padding: '13px 18px', fontSize: '1.02rem' }}
               >
@@ -639,10 +669,15 @@ export function HomeScreen({
                 )}
               </button>
             </form>
+            <button type="button" disabled={busy} className="btn-cine practice-btn"
+              onClick={() => onPractice(name.trim() || 'Editor')}>
+              <Zap size={16} /> Allenamento con i bot
+            </button>
           </div>
           <div className="sprocket-strip" />
         </div>
 
+        <Stats />
         {/* Quick Mechanics Strip */}
         <div
           style={{

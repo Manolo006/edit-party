@@ -1,5 +1,6 @@
 import {
   BUILTIN_CATEGORIES,
+  DEFAULT_PACKS, PACES, selectedCategories,
   QUALITY_TIERS,
   STARTING_LIVES,
   MAX_LIVES,
@@ -7,10 +8,11 @@ import {
   parseRawItems,
 } from './categories.js';
 import {
-  matchDictionaryAnswer,
+  matchDictionaryAnswer, parseCustomAnswers,
   normalizeText,
   scoreFreeCustomAnswer,
 } from './validator.js';
+import { availableAvatar, validAvatar, validPin, successors } from './roomOptions.js';
 import { validateWithGemini } from './aiValidator.js';
 
 export const MAX_PLAYERS = 30;
@@ -128,7 +130,7 @@ export class GameCore {
     return code;
   }
 
-  createRoom({ code: forcedCode, hostName, sessionId, isLobbyOpen = true }) {
+  createRoom({ code: forcedCode, hostName, sessionId, isLobbyOpen = true, avatarId, pin }) {
     const code = forcedCode || this.generateRoomCode();
     const now = Date.now();
     const room = {
@@ -141,10 +143,13 @@ export class GameCore {
       players: [],
       removedReasons: {},
       settings: {
-        enabledPacks: ['pop', 'general', 'daily', 'custom'],
+        enabledPacks: [...DEFAULT_PACKS],
+        excludedIds: [],
+        pace: 'classic',
+        suggestions: true,
         customCategories: [],
         forceGroupsForSmallRoom: false,
-        isLobbyOpen: isLobbyOpen !== false,
+        isLobbyOpen: true,
         geminiApiKey: '',
       },
       usedCategoryIds: new Set(loadRecentCategoryHistory()),
@@ -156,14 +161,15 @@ export class GameCore {
     };
 
     this.rooms.set(code, room);
-    const player = this.addOrReconnectPlayer(room, { name: hostName, sessionId });
+    const player = this.addOrReconnectPlayer(room, { name: hostName, sessionId, avatarId, pin });
+    room.settings.isLobbyOpen = isLobbyOpen !== false;
     return { room, player };
   }
 
   /**
    * Rehydrates an active room from Firebase snapshot if the Host refreshed their browser tab!
    */
-  rehydrateRoomFromCloud(snap) {
+  rehydrateRoomFromCloud(snap, { recovering = false } = {}) {
     if (!snap || !snap.code) return null;
     const existing = this.rooms.get(snap.code);
     if (existing) return existing;
@@ -182,6 +188,7 @@ export class GameCore {
       lobbyOpenedAt: snap.lobbyOpenedAt || snap.createdAt || nowTs,
       lastActivityAt: nowTs,
       hostSessionId: snap.hostSessionId,
+      matchId: snap.matchId || null,
       phase: snap.phase || 'lobby',
       players: (snap.players || []).map((p) => ({
         ...p,
@@ -189,20 +196,26 @@ export class GameCore {
       })),
       removedReasons: { ...(snap.removedReasons || {}) },
       settings: {
-        enabledPacks: snap.settings?.enabledPacks || ['pop', 'general', 'daily', 'custom'],
+        enabledPacks: snap.settings?.enabledPacks || [...DEFAULT_PACKS],
+        excludedIds: snap.settings?.excludedIds || [],
+        pace: snap.settings?.pace || 'classic',
+        suggestions: snap.settings?.suggestions !== false,
         customCategories: customCats,
         forceGroupsForSmallRoom: Boolean(snap.settings?.forceGroupsForSmallRoom),
         isLobbyOpen: snap.settings?.isLobbyOpen !== false,
         geminiApiKey: '',
       },
-      usedCategoryIds: new Set(loadRecentCategoryHistory()),
+      usedCategoryIds: new Set(snap.usedCategoryIds || loadRecentCategoryHistory()),
       tables: new Map(),
       wildcardPlayerId: snap.wildcardPlayerId || null,
-      finalIntroEndsAt: Date.now() + (snap.finalIntroMsLeft || 0),
+      finalIntroEndsAt: snap.finalIntroEndsAt ?? nowTs + (snap.finalIntroMsLeft || 0),
       podium: snap.podium || null,
       botTimers: new Set(),
     };
 
+    for (const p of room.players) {
+      if (!validAvatar(p.avatarId)) p.avatarId = availableAvatar(room.players, null, p.isBot);
+    }
     for (const st of snap.tables || []) {
       const fullCat =
         BUILTIN_CATEGORIES.find((c) => c.id === st.category?.id) ||
@@ -215,8 +228,8 @@ export class GameCore {
         id: st.id,
         name: st.name,
         status: st.status || 'playing',
-        countdownEndsAt: now + (st.countdownMsLeft || 1200),
-        burnPauseEndsAt: now + 1500,
+        countdownEndsAt: st.countdownEndsAt ?? now + (st.countdownMsLeft || 1200),
+        burnPauseEndsAt: st.burnPauseEndsAt ?? now + 1500,
         playerIds: st.playerIds || [],
         activeTurnIndex: activeIdx,
         activePlayerId: st.activePlayerId || null,
@@ -226,14 +239,23 @@ export class GameCore {
         liveTyping: st.liveTyping || { playerId: null, text: '', updatedAt: 0 },
         lastAttemptFeedback: st.lastAttemptFeedback || null,
         feed: st.feed || [],
-        fuseStartedAt: now,
-        turnDurationMs: 9000,
-        fuseEndsAt: now + 9000,
+        turnId: st.turnId || randomHex(12),
+        pace: room.settings.pace,
+        fuseStartedAt: st.fuseStartedAt ?? now,
+        turnDurationMs: st.turnDurationMs ?? 9000,
+        fuseEndsAt: st.fuseEndsAt ?? now + 9000,
         passesInRound: st.passesInRound || 0,
         heatLevel: st.heatLevel || 0,
         contestableClip: st.contestableClip || null,
         winnerPlayerId: st.winnerPlayerId || null,
       };
+      // Keep the turn ID so answers queued while waiting for the host still count.
+      if (recovering && table.status === 'playing') {
+        table.fuseStartedAt = now;
+        table.fuseEndsAt = now + table.turnDurationMs;
+        table.heatLevel = 0;
+      }
+      if (recovering && table.status === 'countdown') table.countdownEndsAt = now + 3000;
       room.tables.set(table.id, table);
       if (table.status === 'playing') {
         this.scheduleBotIfActive(room, table);
@@ -257,9 +279,11 @@ export class GameCore {
         .map((p) => p.name.toLowerCase())
     );
     if (!taken.has(base.toLowerCase())) return base;
-    let n = 2;
-    while (taken.has(`${base} ${n}`.toLowerCase())) n++;
-    return `${base} ${n}`.slice(0, 18);
+    for (let n = 2; ; n++) {
+      const suffix = ' ' + n;
+      const candidate = base.slice(0, 18 - suffix.length) + suffix;
+      if (!taken.has(candidate.toLowerCase())) return candidate;
+    }
   }
 
   touchPlayerActivity(room, sessionId) {
@@ -272,7 +296,7 @@ export class GameCore {
     }
   }
 
-  addOrReconnectPlayer(room, { name, sessionId }) {
+  addOrReconnectPlayer(room, { name, sessionId, avatarId, pin }) {
     const now = Date.now();
     room.lastActivityAt = now;
     if (room.removedReasons && room.removedReasons[sessionId]) {
@@ -308,6 +332,8 @@ export class GameCore {
     player = {
       id,
       sessionId,
+      avatarId: availableAvatar(room.players, avatarId),
+      pin: validPin(pin) ? pin : 0,
       name: cleanName,
       color,
       isBot: false,
@@ -326,6 +352,14 @@ export class GameCore {
 
     room.players.push(player);
     return player;
+  }
+
+  setAvatar(room, sessionId, avatarId, pin) {
+    if (room.phase !== 'lobby' || !validAvatar(avatarId) || !validPin(pin)) return;
+    const player = room.players.find(p => p.sessionId === sessionId && !p.isBot);
+    if (!player || room.players.some(p => p !== player && p.avatarId === avatarId)) return;
+    Object.assign(player, { avatarId, pin });
+    this.emitState(room);
   }
 
   removePlayerBySession(room, sessionId) {
@@ -373,6 +407,8 @@ export class GameCore {
       room.players.push({
         id,
         sessionId: id,
+        avatarId: availableAvatar(room.players, null, true),
+        pin: 0,
         name: this.uniqueName(room, `${baseName} 🤖`),
         color: LUT_COLORS[room.players.length % LUT_COLORS.length],
         isBot: true,
@@ -399,9 +435,15 @@ export class GameCore {
 
   updateSettings(room, requesterSessionId, patch = {}) {
     if (room.hostSessionId !== requesterSessionId || room.phase !== 'lobby') return;
-    if (Array.isArray(patch.enabledPacks) && patch.enabledPacks.length > 0) {
-      room.settings.enabledPacks = patch.enabledPacks;
+    if (Array.isArray(patch.enabledPacks)) {
+      room.settings.enabledPacks = DEFAULT_PACKS.filter((id) => patch.enabledPacks.includes(id));
     }
+    if (Array.isArray(patch.excludedIds)) {
+      const excluded = new Set(patch.excludedIds);
+      room.settings.excludedIds = BUILTIN_CATEGORIES.filter((c) => excluded.has(c.id)).map(c => c.id);
+    }
+    if (Object.hasOwn(PACES, patch.pace)) room.settings.pace = patch.pace;
+    if (typeof patch.suggestions === 'boolean') room.settings.suggestions = patch.suggestions;
     if (typeof patch.forceGroupsForSmallRoom === 'boolean') {
       room.settings.forceGroupsForSmallRoom = patch.forceGroupsForSmallRoom;
     }
@@ -416,17 +458,8 @@ export class GameCore {
 
   addCustomCategory(room, { title, hint, mode, rawItemsText }) {
     const cleanTitle = String(title || '').trim().slice(0, 70);
-    if (!cleanTitle) return;
+    if (!cleanTitle || room.phase !== 'lobby' || room.settings.customCategories.length >= 20) return;
     const catMode = mode === 'dictionary' ? 'dictionary' : 'free';
-    const items =
-      catMode === 'dictionary'
-        ? String(rawItemsText || '')
-            .split(/[\n,;]+/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .map((s) => (s.endsWith('*') ? `${s.slice(0, -1).trim()}|4` : `${s}|2`))
-        : [];
-
     const customCat = {
       id: `custom_${randomHex(6)}`,
       title: cleanTitle,
@@ -439,9 +472,10 @@ export class GameCore {
       pack: 'custom',
       isCustom: true,
       mode: catMode,
-      entries: parseRawItems(items),
+      entries: catMode === 'dictionary' ? parseCustomAnswers(rawItemsText) : [],
     };
 
+    if (catMode === 'dictionary' && customCat.entries.length < 2) return;
     room.settings.customCategories.push(customCat);
     if (!room.settings.enabledPacks.includes('custom')) {
       room.settings.enabledPacks.push('custom');
@@ -456,23 +490,22 @@ export class GameCore {
   }
 
   getAvailableCategories(room) {
-    const packs = new Set(room.settings.enabledPacks);
-    const pool = [
-      ...BUILTIN_CATEGORIES.filter((c) => packs.has(c.pack)),
-      ...(packs.has('custom') ? room.settings.customCategories : []),
-    ];
-    return pool.length > 0 ? pool : BUILTIN_CATEGORIES;
+    return selectedCategories(room.settings);
   }
 
-  pickNextCategory(room) {
+  pickNextCategory(room, lastId) {
     const pool = this.getAvailableCategories(room);
     let unused = pool.filter((c) => !room.usedCategoryIds.has(c.id));
-    if (unused.length === 0) {
+    if (!unused.length) {
       room.usedCategoryIds.clear();
       clearCategoryHistory();
       unused = pool;
     }
-    const chosen = unused[randInt(0, unused.length - 1)];
+    const active = new Set([...room.tables.values()].map(t => t.category?.id));
+    const fresh = unused.filter(c => !active.has(c.id));
+    const different = unused.filter(c => c.id !== lastId);
+    const options = fresh.length ? fresh : different.length ? different : unused;
+    const chosen = options[randInt(0, options.length - 1)];
     room.usedCategoryIds.add(chosen.id);
     recordCategoryInHistory(chosen.id);
     return chosen;
@@ -484,7 +517,8 @@ export class GameCore {
   }
 
   startTournament(room, requesterSessionId) {
-    if (room.hostSessionId !== requesterSessionId || room.players.length < 2) return;
+    if (room.phase !== 'lobby' || room.hostSessionId !== requesterSessionId ||
+        room.players.length < 2 || !this.getAvailableCategories(room).length) return;
 
     this.clearRoomBotTimers(room);
     room.tables.clear();
@@ -503,6 +537,7 @@ export class GameCore {
       p.groupId = null;
     }
 
+    room.matchId = Date.now() + '-' + randomHex(16);
     const total = room.players.length;
     const useGroups = total >= 9 || (room.settings.forceGroupsForSmallRoom && total >= 4);
 
@@ -606,7 +641,8 @@ export class GameCore {
       return;
     }
 
-    const category = this.pickNextCategory(room);
+    const category = this.pickNextCategory(room, table.category?.id);
+    table.pace = room.settings.pace;
     table.category = category;
     table.usedAnswerIds = new Set();
     table.usedAnswersList = [];
@@ -626,7 +662,7 @@ export class GameCore {
     }
 
     table.status = 'countdown';
-    table.countdownEndsAt = Date.now() + (isFirstRound ? 2300 : 1200);
+    table.countdownEndsAt = Date.now() + 3000;
   }
 
   rollRandomTurnFuseMs(passesInRound = 0) {
@@ -639,7 +675,9 @@ export class GameCore {
 
   resetFuseForCurrentTurn(table) {
     const now = Date.now();
-    const duration = this.rollRandomTurnFuseMs(table.passesInRound);
+    const pace = PACES[table.pace] || PACES.classic;
+    const duration = Math.round(this.rollRandomTurnFuseMs(table.passesInRound) * pace.factor);
+    table.turnId = randomHex(12);
     table.fuseStartedAt = now;
     table.turnDurationMs = duration;
     table.fuseEndsAt = now + duration;
@@ -688,12 +726,13 @@ export class GameCore {
     this.emitTyping(room, table);
   }
 
-  async submitAnswer(room, sessionId, rawText) {
+  async submitAnswer(room, sessionId, rawText, turnId) {
     const player = room.players.find((p) => p.sessionId === sessionId);
     if (!player) return;
     const table = this.findPlayerActiveTable(room, player.id);
     if (!table || table.status !== 'playing' || table.activePlayerId !== player.id) return;
 
+    if (turnId && turnId !== table.turnId) return;
     const trimmed = String(rawText || '').trim().slice(0, 60);
     if (!trimmed) return;
     await this.processSubmittedAnswer(room, table, player, trimmed);
@@ -702,7 +741,16 @@ export class GameCore {
   async processSubmittedAnswer(room, table, player, trimmed) {
     if (table.status !== 'playing' || table.activePlayerId !== player.id) return;
 
+    const turnId = table.turnId;
+    const stillCurrent = () => this.rooms.get(room.code) === room &&
+      room.tables.get(table.id) === table && table.status === 'playing' &&
+      table.activePlayerId === player.id && table.turnId === turnId && Date.now() < table.fuseEndsAt;
+    if (!stillCurrent()) return;
     const cat = table.category;
+    const before = {
+      score: player.score, acceptedCount: player.acceptedCount, wowCount: player.wowCount,
+      lifeProgress: player.lifeProgress, lives: player.lives, extraLifeEarnedInPhase: player.extraLifeEarnedInPhase,
+    };
     let resolvedEntry = null;
     let matchType = 'exact';
 
@@ -722,7 +770,7 @@ export class GameCore {
         categoryHint: cat.hint,
         apiKey: room.settings.geminiApiKey,
       });
-      if (table.status !== 'playing' || table.activePlayerId !== player.id) return;
+      if (!stillCurrent()) return;
 
       if (aiRes && aiRes.valid === false) {
         this.rejectAttempt(room, table, player, trimmed, 'wrong');
@@ -756,7 +804,7 @@ export class GameCore {
           categoryHint: cat.hint,
           apiKey: room.settings.geminiApiKey,
         });
-        if (table.status !== 'playing' || table.activePlayerId !== player.id) return;
+        if (!stillCurrent()) return;
 
         if (aiRes?.valid && aiRes.entry) {
           if (table.usedAnswerIds.has(aiRes.entry.id)) {
@@ -825,7 +873,8 @@ export class GameCore {
         canonical: resolvedEntry.canonical,
         playerId: player.id,
         playerName: player.name,
-        pointsAwarded: qInfo.points,
+        before,
+        pointsAwarded: player.score - before.score,
         votes: [],
         neededVotes: Math.max(1, Math.ceil(otherAlive * 0.5)),
         expiresAt: Date.now() + 6500,
@@ -843,12 +892,20 @@ export class GameCore {
       matchType,
       tier: tierNum,
       qualityCode: qInfo.shortLabel,
-      points: qInfo.points,
+      points: player.score - before.score,
       gainedLifeReason,
     });
 
     table.passesInRound += 1;
     this.advanceTurnToNextAlive(room, table, table.activeTurnIndex);
+    // Don't burn the next player when the last available answer was used.
+    if (cat.mode === 'dictionary' && cat.entries.length &&
+        cat.entries.every(e => table.usedAnswerIds.has(e.id))) {
+      this.startTableRound(room, table);
+      this.emitTyping(room, table);
+      this.emitState(room);
+      return;
+    }
     this.resetFuseForCurrentTurn(table);
     this.emitTyping(room, table);
     this.emitState(room);
@@ -869,12 +926,13 @@ export class GameCore {
     this.emitState(room);
   }
 
-  voteContestClip(room, sessionId) {
+  voteContestClip(room, sessionId, clipId) {
     const voter = room.players.find((p) => p.sessionId === sessionId);
     if (!voter || voter.lives <= 0) return;
     const table = this.findPlayerActiveTable(room, voter.id);
     if (!table || !table.contestableClip) return;
     const clip = table.contestableClip;
+    if (clipId && clipId !== clip.clipId) return;
     if (Date.now() > clip.expiresAt) {
       table.contestableClip = null;
       return;
@@ -886,7 +944,8 @@ export class GameCore {
       const offender = room.players.find((p) => p.id === clip.playerId);
       table.contestableClip = null;
       if (offender && offender.status === 'alive') {
-        offender.score = Math.max(0, offender.score - clip.pointsAwarded);
+        if (clip.before) Object.assign(offender, clip.before);
+        else offender.score = Math.max(0, offender.score - clip.pointsAwarded);
         offender.lives = Math.max(0, offender.lives - 1);
         const eliminated = offender.lives === 0;
         if (eliminated) offender.status = 'eliminated';
@@ -1024,6 +1083,7 @@ export class GameCore {
     const wildcardPlayer = room.players.find((p) => p.id === room.wildcardPlayerId) || null;
 
     room.podium = {
+      finishedAt: Date.now(),
       champion: champion
         ? { id: champion.id, name: champion.name, color: champion.color, score: champion.score }
         : null,
@@ -1066,6 +1126,7 @@ export class GameCore {
     this.clearRoomBotTimers(room);
     const now = Date.now();
     room.phase = 'lobby';
+    room.players = room.players.filter(p => p.connected !== false);
     room.lobbyOpenedAt = now;
     room.tables.clear();
     room.podium = null;
@@ -1091,12 +1152,13 @@ export class GameCore {
     const activePlayer = room.players.find((p) => p.id === table.activePlayerId);
     if (!activePlayer || !activePlayer.isBot) return;
 
+    const turnId = table.turnId;
     const difficultyPenalty = Math.min(5500, table.passesInRound * 650);
     const thinkDelay = randInt(2400, 5200) + difficultyPenalty;
 
     const startTimer = setTimeout(() => {
       room.botTimers.delete(startTimer);
-      if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
+      if (table.turnId !== turnId || table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
 
       const panicChance = Math.min(0.72, 0.32 + table.passesInRound * 0.08);
       if (Math.random() < panicChance) {
@@ -1112,7 +1174,7 @@ export class GameCore {
           if (Math.random() < 0.6) return;
           const retryTimer = setTimeout(() => {
             room.botTimers.delete(retryTimer);
-            if (table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
+            if (table.turnId !== turnId || table.status !== 'playing' || table.activePlayerId !== activePlayer.id) return;
             this.botPickAndTypeValid(room, table, activePlayer);
           }, randInt(3500, 6800));
           room.botTimers.add(retryTimer);
@@ -1154,11 +1216,12 @@ export class GameCore {
   }
 
   animateBotTyping(room, table, botPlayer, word, onComplete) {
+    const turnId = table.turnId;
     const chars = Array.from(word);
     let idx = 0;
 
     const step = () => {
-      if (table.status !== 'playing' || table.activePlayerId !== botPlayer.id) return;
+      if (table.turnId !== turnId || table.status !== 'playing' || table.activePlayerId !== botPlayer.id) return;
       idx += 1;
       const slice = chars.slice(0, idx).join('');
       table.liveTyping = {
@@ -1171,7 +1234,7 @@ export class GameCore {
       if (idx >= chars.length) {
         const submitTimer = setTimeout(() => {
           room.botTimers.delete(submitTimer);
-          onComplete();
+          if (table.turnId === turnId) onComplete();
         }, randInt(250, 550));
         room.botTimers.add(submitTimer);
       } else {
@@ -1289,6 +1352,12 @@ export class GameCore {
       id: table.id,
       name: table.name,
       status: table.status,
+      turnId: table.turnId || null,
+      fuseStartedAt: table.fuseStartedAt,
+      turnDurationMs: table.turnDurationMs,
+      fuseEndsAt: table.fuseEndsAt,
+      countdownEndsAt: table.countdownEndsAt,
+      burnPauseEndsAt: table.burnPauseEndsAt,
       countdownMsLeft: Math.max(0, table.countdownEndsAt - Date.now()),
       playerIds: table.playerIds,
       activePlayerId: table.activePlayerId,
@@ -1335,11 +1404,19 @@ export class GameCore {
       lobbyOpenedAt: room.lobbyOpenedAt || room.createdAt,
       updatedAt: Date.now(),
       hostSessionId: room.hostSessionId,
+      matchId: room.matchId || null,
+      successorOrder: Object.fromEntries(successors(room.players, room.hostSessionId).map((p, i) => [p.sessionId, i])),
+      memberIds: Object.fromEntries(room.players.filter(p => !p.isBot).map(p => [p.sessionId, p.id])),
+      usedCategoryIds: [...room.usedCategoryIds],
+      finalIntroEndsAt: room.finalIntroEndsAt,
       phase: room.phase,
       maxPlayers: MAX_PLAYERS,
       removedReasons: room.removedReasons || {},
       settings: {
         enabledPacks: room.settings.enabledPacks,
+        pace: room.settings.pace,
+        excludedIds: room.settings.excludedIds,
+        suggestions: room.settings.suggestions,
         forceGroupsForSmallRoom: Boolean(room.settings.forceGroupsForSmallRoom),
         isLobbyOpen: room.settings.isLobbyOpen !== false,
         hasGeminiKey: Boolean(room.settings.geminiApiKey),
@@ -1358,6 +1435,8 @@ export class GameCore {
         color: p.color,
         isBot: Boolean(p.isBot),
         isHost: p.sessionId === room.hostSessionId,
+        avatarId: p.avatarId,
+        pin: p.pin || 0,
         connected: Boolean(p.connected),
         lastActiveAt: p.lastActiveAt || room.lobbyOpenedAt || room.createdAt,
         lives: p.lives,

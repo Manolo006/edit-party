@@ -1,6 +1,9 @@
-import { initializeApp } from 'firebase/app';
+import { inviteCode, isPrivate, validCode, successors } from '../shared/roomOptions.js';
+import { loadLook } from '../shared/profile.js';
+import { db } from './session.js';
+import { DEFAULT_PACKS } from '../shared/categories.js';
 import {
-  getFirestore,
+  writeBatch, runTransaction, serverTimestamp,
   doc,
   getDoc,
   setDoc,
@@ -15,20 +18,9 @@ import {
   USER_LOBBY_AFK_TIMEOUT_MS,
 } from '../shared/gameCore.js';
 
-const firebaseConfig = {
-  projectId: 'editparty',
-  appId: '1:617670428062:web:5854e3f77e61ee440c428f',
-  storageBucket: 'editparty.firebasestorage.app',
-  apiKey: 'AIzaSyBS8k34VN0-oqOQ0Q2GaArQUqiG8y41sN0',
-  authDomain: 'editparty.firebaseapp.com',
-  messagingSenderId: '617670428062',
-};
-
-const app = initializeApp(firebaseConfig);
-const db = getFirestore(app);
-
 const STALE_LOBBY_MS = 3 * 60 * 1000; // 3 minutes without host heartbeat
-const HOST_HEARTBEAT_MS = 25 * 1000;
+const HOST_HEARTBEAT_MS = 12_000;
+const takeoverDelay = rank => 30_000 + 3000 * rank; // Also enforced in firestore.rules
 
 function sanitizeForFirestore(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -39,7 +31,7 @@ export function formatActiveLobbySummary(
   now = Date.now(),
   lobbyIdleTimeoutMs = LOBBY_UNSTARTED_TIMEOUT_MS
 ) {
-  if (!rawRoom || !rawRoom.code) return null;
+  if (!rawRoom || !rawRoom.code || isPrivate(rawRoom.code)) return null;
   const lastActive = rawRoom.updatedAt || rawRoom.createdAt || 0;
   if (now - lastActive > STALE_LOBBY_MS) return null;
 
@@ -105,13 +97,18 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
 
   return {
     code: sharedRoom.code,
+    privateRoom: isPrivate(sharedRoom.code),
+    matchId: sharedRoom.matchId,
     phase: sharedRoom.phase || 'lobby',
     lobbyOpenedAt: sharedRoom.lobbyOpenedAt || sharedRoom.createdAt || Date.now(),
     meId: me ? me.id : null,
     isHost: sharedRoom.hostSessionId === mySessionId,
     maxPlayers: sharedRoom.maxPlayers || 30,
     settings: {
-      enabledPacks: sharedRoom.settings?.enabledPacks || ['pop', 'general', 'daily', 'custom'],
+      enabledPacks: sharedRoom.settings?.enabledPacks || DEFAULT_PACKS,
+      excludedIds: sharedRoom.settings?.excludedIds || [],
+      pace: sharedRoom.settings?.pace || 'classic',
+      suggestions: sharedRoom.settings?.suggestions !== false,
       forceGroupsForSmallRoom: Boolean(sharedRoom.settings?.forceGroupsForSmallRoom),
       isLobbyOpen: sharedRoom.settings?.isLobbyOpen !== false,
       hasGeminiKey: Boolean(sharedRoom.settings?.hasGeminiKey),
@@ -125,6 +122,8 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
       name: p.name,
       color: p.color,
       isBot: Boolean(p.isBot),
+      avatarId: p.avatarId,
+      pin: p.pin || 0,
       isHost: p.sessionId === sharedRoom.hostSessionId,
       connected: p.connected !== false,
       lives: p.lives ?? 2,
@@ -173,6 +172,7 @@ export function formatRoomForViewer(sharedRoom, mySessionId, typingOverrides = {
 export class FirebaseRoomClient {
   constructor({
     sessionId,
+    practice = false,
     onRoomUpdate,
     onLobbiesUpdate,
     onIdleStatusUpdate,
@@ -182,6 +182,8 @@ export class FirebaseRoomClient {
     userAfkTimeoutMs = USER_LOBBY_AFK_TIMEOUT_MS,
   }) {
     this.sessionId = sessionId;
+    this.practice = practice;
+    this.destroyed = false;
     this.onRoomUpdate = onRoomUpdate;
     this.onLobbiesUpdate = onLobbiesUpdate;
     this.onIdleStatusUpdate = onIdleStatusUpdate;
@@ -189,7 +191,8 @@ export class FirebaseRoomClient {
     this.onConnectionChange = onConnectionChange;
 
     this.lobbyIdleTimeoutMs = lobbyIdleTimeoutMs;
-    this.userAfkTimeoutMs = userAfkTimeoutMs;
+    this.userAfkTimeoutMs = practice ? Infinity : userAfkTimeoutMs;
+    if (practice) this.lobbyIdleTimeoutMs = Infinity;
 
     this.activeCode = null;
     this.hasConfirmedJoin = false;
@@ -220,15 +223,15 @@ export class FirebaseRoomClient {
       onStateChange: (sharedSnap) => {
         this.latestSharedRoom = sharedSnap;
         this.emitLocalView();
-        this.pushHostStateToFirestore(sharedSnap);
+        if (!practice) this.pushHostStateToFirestore(sharedSnap).catch(() => this.onConnectionChange?.(false));
       },
       onTypingChange: (code, tableId, liveTyping) => {
         this.typingMap[tableId] = liveTyping;
         this.emitLocalView();
-        this.writeTypingThrottled(code, tableId, liveTyping);
+        if (!practice) this.writeTypingThrottled(code, tableId, liveTyping);
       },
       onRoomExpired: async (expiredCode, reasonMsg) => {
-        await deleteDoc(doc(db, 'rooms', expiredCode)).catch(() => {});
+        if (!practice) await this.deleteHostedRoom(expiredCode);
         if (this.activeCode === expiredCode) {
           this.cleanupListeners();
           this.activeCode = null;
@@ -260,18 +263,18 @@ export class FirebaseRoomClient {
       },
     });
 
-    this.setupDomActivityListeners();
-    this.startIdleMonitor();
-    this.startLobbyDirectoryListener();
-
-    // Firebase client starts ready immediately
-    setTimeout(() => this.onConnectionChange?.(true), 10);
+    if (!practice) {
+      this.setupDomActivityListeners();
+      this.startIdleMonitor();
+      this.startLobbyDirectoryListener();
+    }
   }
 
   destroy() {
+    this.destroyed = true;
     this.cleanupListeners();
     this.stopLobbyDirectoryListener();
-    this.teardownDomActivityListeners();
+    if (!this.practice) this.teardownDomActivityListeners();
     if (this.idleMonitorTimer) {
       clearInterval(this.idleMonitorTimer);
       this.idleMonitorTimer = null;
@@ -391,7 +394,8 @@ export class FirebaseRoomClient {
     try {
       const code = this.activeCode;
       if (code && deleteEntireRoom) {
-        await deleteDoc(doc(db, 'rooms', code)).catch(() => {});
+        // Guests may abandon a stale lobby, but only its host may delete it.
+        if (this.hostCore.getRoom(code)) await this.deleteHostedRoom(code);
         this.cleanupListeners();
         this.activeCode = null;
         this.hasConfirmedJoin = false;
@@ -409,6 +413,10 @@ export class FirebaseRoomClient {
   }
 
   cleanupListeners() {
+    clearTimeout(this.takeoverTimer);
+    Object.values(this.pendingTypingTimer).forEach(clearTimeout);
+    this.pendingTypingTimer = {};
+    this.processedActionIds.clear();
     this.unsubRoom?.();
     this.unsubTyping?.();
     this.unsubActions?.();
@@ -427,10 +435,10 @@ export class FirebaseRoomClient {
   }
 
   startLobbyDirectoryListener() {
-    if (this.unsubDirectory) return;
+    if (this.unsubDirectory || this.practice || this.destroyed) return;
 
     this.unsubDirectory = onSnapshot(
-      collection(db, 'rooms'),
+      collection(db, 'roomDirectory'),
       (qs) => {
         this.onConnectionChange?.(true);
         this.rawRoomsCache.clear();
@@ -440,6 +448,8 @@ export class FirebaseRoomClient {
         this.emitLobbyDirectory();
       },
       (err) => {
+        this.onConnectionChange?.(false);
+        this.onError?.('Elenco stanze non disponibile. Puoi allenarti con i bot.');
         console.warn('Lobby directory listener error:', err?.message);
       }
     );
@@ -463,8 +473,9 @@ export class FirebaseRoomClient {
     const now = Date.now();
     const list = [];
     for (const raw of this.rawRoomsCache.values()) {
-      const summary = formatActiveLobbySummary(raw, now, this.lobbyIdleTimeoutMs);
-      if (summary) list.push(summary);
+      if (now - raw.updatedAt > STALE_LOBBY_MS) continue;
+      if (raw.phase === 'lobby' && now - raw.lobbyOpenedAt >= this.lobbyIdleTimeoutMs) continue;
+      list.push(raw);
     }
 
     list.sort((a, b) => {
@@ -475,34 +486,74 @@ export class FirebaseRoomClient {
     this.onLobbiesUpdate(list);
   }
 
+  // Guests wait in arrival order. Only the server can confirm an expired lease.
+  watchHost(code, data) {
+    clearTimeout(this.takeoverTimer);
+    const rank = data.successorOrder?.[this.sessionId];
+    if (!Number.isInteger(rank) || !data.hostBeat?.toMillis || data.hostSessionId === this.sessionId) return;
+    const due = data.hostBeat.toMillis() + takeoverDelay(rank);
+    const attempt = async () => {
+      if (this.destroyed || this.activeCode !== code || this.hostCore.getRoom(code)) return;
+      try {
+        await runTransaction(db, async tx => {
+          const ref = doc(db, 'rooms', code);
+          const fresh = (await tx.get(ref)).data();
+          if (!fresh || fresh.hostSessionId !== data.hostSessionId ||
+              !fresh.hostBeat?.isEqual(data.hostBeat) || this.activeCode !== code || this.destroyed) return;
+          tx.update(ref, { hostSessionId: this.sessionId, hostBeat: serverTimestamp() });
+        });
+      } catch {
+        if (this.activeCode === code && this.latestSharedRoom?.hostBeat?.isEqual(data.hostBeat)) {
+          this.takeoverTimer = setTimeout(attempt, 3000);
+        }
+      }
+    };
+    this.takeoverTimer = setTimeout(attempt, Math.max(1000, due - Date.now() + 300));
+  }
+
   startHostHeartbeat(code) {
     if (this.hostHeartbeatTimer) clearInterval(this.hostHeartbeatTimer);
     this.hostHeartbeatTimer = setInterval(() => {
       const hostRoom = this.hostCore.getRoom(code);
       if (!hostRoom) return;
-      setDoc(doc(db, 'rooms', code), { updatedAt: Date.now() }, { merge: true }).catch(
-        () => {}
-      );
+      this.pushHostStateToFirestore(this.hostCore.serializeSharedRoom(hostRoom), true)
+        .catch(() => this.onConnectionChange?.(false));
     }, HOST_HEARTBEAT_MS);
   }
 
   emitLocalView() {
-    if (!this.latestSharedRoom) return;
+    if (!this.latestSharedRoom || (!this.practice && !this.hasConfirmedJoin)) return;
     const formatted = formatRoomForViewer(
       this.latestSharedRoom,
       this.sessionId,
       this.typingMap
     );
-    this.onRoomUpdate?.(formatted);
+    this.onRoomUpdate?.({ ...formatted, practice: this.practice });
   }
 
-  async pushHostStateToFirestore(sharedSnap) {
-    try {
-      const ref = doc(db, 'rooms', sharedSnap.code);
-      await setDoc(ref, sanitizeForFirestore(sharedSnap));
-    } catch (err) {
-      console.error('Firestore state sync error:', err);
+  async deleteHostedRoom(code) {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'rooms', code));
+    batch.delete(doc(db, 'roomDirectory', code));
+    for (const id of ['G1', 'G2', 'G3', 'G4', 'FINAL']) {
+      batch.delete(doc(db, 'rooms', code, 'typing', id));
     }
+    await batch.commit().catch(() => this.onConnectionChange?.(false));
+  }
+
+  async pushHostStateToFirestore(sharedSnap, heartbeat = false) {
+    const summary = formatActiveLobbySummary(sharedSnap);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'rooms', sharedSnap.code), {
+      ...sanitizeForFirestore(sharedSnap), hostBeat: serverTimestamp(),
+    });
+    // Keep game events out of the directory, even when other rooms are busy.
+    const signature = JSON.stringify({ ...summary, updatedAt: 0 });
+    if (summary && (heartbeat || this.directorySignature !== signature)) {
+      batch.set(doc(db, 'roomDirectory', sharedSnap.code), summary);
+      this.directorySignature = signature;
+    }
+    await batch.commit();
   }
 
   writeTypingThrottled(code, tableId, liveTyping) {
@@ -528,6 +579,7 @@ export class FirebaseRoomClient {
   }
 
   subscribeToRoomStreams(code, isHost) {
+    if (this.destroyed) return;
     this.cleanupListeners();
     this.stopLobbyDirectoryListener();
     this.activeCode = code;
@@ -566,7 +618,16 @@ export class FirebaseRoomClient {
           }
           return;
         }
+        if (snap.metadata.hasPendingWrites) return;
         const data = snap.data();
+        const localHost = this.hostCore.getRoom(code);
+        if (localHost && data.hostSessionId !== this.sessionId) {
+          this.hostCore.clearRoomBotTimers(localHost);
+          this.hostCore.rooms.delete(code);
+          clearInterval(this.hostHeartbeatTimer);
+          this.unsubActions?.();
+          this.unsubActions = null;
+        }
         const amInPlayers = (data.players || []).some(
           (p) => p.sessionId === this.sessionId
         );
@@ -597,18 +658,30 @@ export class FirebaseRoomClient {
 
         // If we are NOT the in-memory host, update from cloud snapshot
         if (!this.hostCore.getRoom(code)) {
-          // If this tab WAS the host (or was promoted to host!), rehydrate host engine!
+          const previous = this.latestSharedRoom?.hostSessionId;
+          this.latestSharedRoom = data;
+          this.watchHost(code, data);
           if (data.hostSessionId === this.sessionId && amInPlayers) {
-            this.hostCore.rehydrateRoomFromCloud(data);
+            // An automatic takeover only changed the owner and timestamp.
+            // A graceful transfer has already recalculated successorOrder.
+            const recovering = Number.isInteger(data.successorOrder?.[this.sessionId]);
+            const promoted = this.hostCore.rehydrateRoomFromCloud(data, { recovering });
+            const oldHost = promoted.players.find(p => p.sessionId === previous);
+            if (oldHost && previous !== this.sessionId) {
+              if (promoted.phase === 'lobby') promoted.players = promoted.players.filter(p => p !== oldHost);
+              else oldHost.connected = false;
+            }
+            this.directorySignature = null;
             this.startHostActionsListener(code);
             this.startHostHeartbeat(code);
-          }
-          this.latestSharedRoom = data;
-          this.emitLocalView();
+            this.hostCore.emitState(promoted);
+          } else if (amInPlayers) this.emitLocalView();
         }
       },
-      () => {
-        this.onConnectionChange?.(false);
+      (err) => {
+        if (err.code === 'permission-denied' && this.activeCode === code) {
+          this.resetJoin('Accesso terminato. La stanza è chiusa o sei stato rimosso.');
+        } else this.onConnectionChange?.(false);
       }
     );
 
@@ -630,7 +703,7 @@ export class FirebaseRoomClient {
         }
       });
       this.emitLocalView();
-    });
+    }, () => { this.typingMap = {}; });
 
     if (isHost) {
       this.startHostActionsListener(code);
@@ -659,7 +732,7 @@ export class FirebaseRoomClient {
           console.warn('Action rejected:', e?.message);
         }
       });
-    });
+    }, () => { if (this.hostCore.getRoom(code)) this.onConnectionChange?.(false); });
   }
 
   async executeOnHostCore(room, senderSessionId, msg) {
@@ -670,7 +743,7 @@ export class FirebaseRoomClient {
         break;
       case 'room:join':
         this.hostCore.addOrReconnectPlayer(room, {
-          name: msg.name,
+          name: msg.name, avatarId: msg.avatarId, pin: msg.pin,
           sessionId: senderSessionId,
         });
         this.hostCore.emitState(room);
@@ -683,10 +756,13 @@ export class FirebaseRoomClient {
         if (!anyConnectedHuman) {
           this.hostCore.clearRoomBotTimers(room);
           this.hostCore.rooms.delete(room.code);
-          await deleteDoc(doc(db, 'rooms', room.code)).catch(() => {});
+          await this.deleteHostedRoom(room.code);
         }
         break;
       }
+      case 'lobby:avatar':
+        this.hostCore.setAvatar(room, senderSessionId, msg.avatarId, msg.pin);
+        break;
       case 'lobby:add_bots':
         this.hostCore.addBots(room, senderSessionId, Number(msg.count) || 1, Boolean(msg.fillTo));
         break;
@@ -712,10 +788,10 @@ export class FirebaseRoomClient {
         this.hostCore.handleLiveTyping(room, senderSessionId, msg.text);
         break;
       case 'game:submit':
-        await this.hostCore.submitAnswer(room, senderSessionId, msg.text);
+        await this.hostCore.submitAnswer(room, senderSessionId, msg.text, msg.turnId);
         break;
       case 'game:contest':
-        this.hostCore.voteContestClip(room, senderSessionId);
+        this.hostCore.voteContestClip(room, senderSessionId, msg.clipId);
         break;
       case 'game:back_to_lobby':
         this.hostCore.returnToLobby(room, senderSessionId);
@@ -725,43 +801,68 @@ export class FirebaseRoomClient {
     }
   }
 
-  async createRoom({ name, isLobbyOpen = true }) {
+  startPractice(name) {
+    if (!this.practice) return;
+    const { room } = this.hostCore.createRoom({ code: 'PROVA', hostName: name, ...loadLook(), sessionId: this.sessionId });
+    this.activeCode = room.code;
+    this.hostCore.addBots(room, this.sessionId, 3);
+  }
+
+  async createRoom({ name, isLobbyOpen = true, privateRoom = false }) {
     try {
       this.lastUserActivityAt = Date.now();
-      let code = this.hostCore.generateRoomCode();
+      let code;
       for (let attempt = 0; attempt < 5; attempt++) {
-        const existing = await getDoc(doc(db, 'rooms', code));
-        if (!existing.exists()) break;
-        const ageMs = Date.now() - (existing.data()?.updatedAt || 0);
-        if (ageMs > STALE_LOBBY_MS) break;
-        code = this.hostCore.generateRoomCode();
+        const candidate = privateRoom ? inviteCode() : this.hostCore.generateRoomCode();
+        const existing = await getDoc(doc(db, privateRoom ? 'rooms' : 'roomDirectory', candidate));
+        if (this.destroyed) return;
+        if (!existing.exists()) {
+          code = candidate;
+          break;
+        }
       }
+      if (!code) throw new Error('Nessun codice disponibile. Riprova.');
 
       const { room } = this.hostCore.createRoom({
         code,
-        hostName: name,
+        hostName: name, ...loadLook(),
         sessionId: this.sessionId,
         isLobbyOpen,
       });
 
       const shared = this.hostCore.serializeSharedRoom(room);
       this.latestSharedRoom = shared;
-      await setDoc(doc(db, 'rooms', code), sanitizeForFirestore(shared));
+      await this.pushHostStateToFirestore(shared, true);
+      if (this.destroyed) return;
 
       this.subscribeToRoomStreams(code, true);
       this.emitLocalView();
     } catch (err) {
-      this.onError?.(err?.message || 'Impossibile creare la stanza.');
+      this.hostCore.rooms.delete(this.latestSharedRoom?.code);
+      if (!this.destroyed) this.onError?.('Impossibile creare la stanza. Verifica la connessione.');
     }
+  }
+
+  resetJoin(message) {
+    if (this.destroyed) return;
+    this.cleanupListeners();
+    this.activeCode = null;
+    this.hasConfirmedJoin = false;
+    this.latestSharedRoom = null;
+    this.onIdleStatusUpdate?.(null);
+    this.onRoomUpdate?.(null);
+    this.onError?.(message);
+    this.startLobbyDirectoryListener();
   }
 
   async joinRoom({ code, name }) {
     const upper = String(code || '').trim().toUpperCase();
-    if (!upper) return;
+    if (!validCode(upper)) return this.resetJoin('Codice stanza non valido.');
 
     try {
       this.lastUserActivityAt = Date.now();
       const snap = await getDoc(doc(db, 'rooms', upper));
+      if (this.destroyed) return;
       if (!snap.exists()) {
         this.onError?.(`Stanza "${upper}" non trovata.`);
         return;
@@ -787,7 +888,6 @@ export class FirebaseRoomClient {
           openedAt > 0 &&
           Date.now() - openedAt >= this.lobbyIdleTimeoutMs
         ) {
-          await deleteDoc(doc(db, 'rooms', upper)).catch(() => {});
           this.onError?.(
             '⏱️ Questa lobby è scaduta (30 minuti senza avviare la partita).'
           );
@@ -809,35 +909,25 @@ export class FirebaseRoomClient {
 
       this.latestSharedRoom = data;
       this.subscribeToRoomStreams(upper, false);
-      this.emitLocalView();
 
       await addDoc(collection(db, 'rooms', upper, 'actions'), {
         type: 'room:join',
-        name,
+        name, ...loadLook(),
         sessionId: this.sessionId,
         ts: Date.now(),
       });
 
-      if (!alreadyIn) {
-        this.joinAckTimer = setTimeout(async () => {
-          const joined = (this.latestSharedRoom?.players || []).some(
-            (p) => p.sessionId === this.sessionId
-          );
-          if (!joined && this.activeCode === upper) {
-            await deleteDoc(doc(db, 'rooms', upper)).catch(() => {});
-            this.cleanupListeners();
-            this.activeCode = null;
-            this.hasConfirmedJoin = false;
-            this.latestSharedRoom = null;
-            this.onIdleStatusUpdate?.(null);
-            this.onRoomUpdate?.(null);
-            this.onError?.("Questa lobby non è più attiva (l'host si è disconnesso).");
-            this.startLobbyDirectoryListener();
+      if (!this.hasConfirmedJoin && this.activeCode === upper && !this.destroyed) {
+        this.joinAckTimer = setTimeout(() => {
+          if (!this.hasConfirmedJoin && this.activeCode === upper) {
+            this.resetJoin('Il Regista non ha risposto in tempo. Riprova tra poco.');
           }
-        }, 5000);
+        }, 8000);
       }
     } catch (err) {
-      this.onError?.(err?.message || "Errore durante l'ingresso nella stanza.");
+      this.resetJoin(err.code === 'permission-denied'
+        ? 'Accesso non disponibile. La stanza potrebbe essere chiusa o già in gioco.'
+        : 'Errore durante l’ingresso nella stanza.');
     }
   }
 
@@ -887,22 +977,25 @@ export class FirebaseRoomClient {
 
   async leaveRoom() {
     const code = this.activeCode;
-    if (code) {
+    this.cleanupListeners();
+    if (code && !this.practice) {
       const hostRoom = this.hostCore.getRoom(code);
       if (hostRoom) {
-        const remainingHumans = hostRoom.players.filter(
-          (p) => !p.isBot && p.connected !== false && p.sessionId !== this.sessionId
-        );
+        const remainingHumans = successors(hostRoom.players, this.sessionId);
         this.hostCore.clearRoomBotTimers(hostRoom);
         this.hostCore.rooms.delete(code);
 
         if (remainingHumans.length === 0) {
-          await deleteDoc(doc(db, 'rooms', code)).catch(() => {});
+          await this.deleteHostedRoom(code);
         } else {
-          hostRoom.players = hostRoom.players.filter((p) => p.sessionId !== this.sessionId);
+          if (hostRoom.phase === 'lobby' || hostRoom.phase === 'podium') {
+            hostRoom.players = hostRoom.players.filter(p => p.sessionId !== this.sessionId);
+          } else {
+            hostRoom.players.find(p => p.sessionId === this.sessionId).connected = false;
+          }
           hostRoom.hostSessionId = remainingHumans[0].sessionId;
           const snap = this.hostCore.serializeSharedRoom(hostRoom);
-          await setDoc(doc(db, 'rooms', code), sanitizeForFirestore(snap)).catch(() => {});
+          await this.pushHostStateToFirestore(snap, true).catch(() => this.onConnectionChange?.(false));
         }
       } else {
         await addDoc(collection(db, 'rooms', code, 'actions'), {

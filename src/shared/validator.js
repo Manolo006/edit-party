@@ -1,3 +1,4 @@
+import { SHORTCUTS } from './data/shortcuts.js';
 import { QUALITY_TIERS, parseRawItems } from './categories.js';
 
 const LEADING_ARTICLES_REGEX = /^(il|lo|la|i|gli|le|un|uno|una|the|a|an)\s+/i;
@@ -16,6 +17,18 @@ export function normalizeText(str = '') {
     .replace(/\s+/g, ' ')
     .trim();
   return s;
+}
+
+export function parseCustomAnswers(text) {
+  const unique = new Map();
+  for (const raw of String(text || '').slice(0, 3000).split(/[\n,;]+/)) {
+    const canonical = raw.trim().replace(/\*$/, '').trim();
+    const key = normalizeText(canonical);
+    if (!key || canonical.length > 60 || canonical.includes('|') || unique.has(key)) continue;
+    unique.set(key, { canonical, tier: raw.trim().endsWith('*') ? 4 : 2 });
+    if (unique.size === 100) break;
+  }
+  return parseRawItems([...unique.values()]);
 }
 
 export function stripArticles(normStr = '') {
@@ -62,9 +75,11 @@ export function editDistance(a, b) {
   return dp[lenA][lenB];
 }
 
-function getIndexedEntries(category) {
-  if (!category) return [];
-  if (category._indexed) return category._indexed;
+const indexes = new WeakMap();
+
+function getCategoryIndex(category) {
+  if (!category) return { entries: [], shortcuts: new Map() };
+  if (indexes.has(category)) return indexes.get(category);
 
   const rawEntries = category.entries || parseRawItems(category.items || []);
   const indexed = rawEntries.map((entry) => {
@@ -90,8 +105,20 @@ function getIndexedEntries(category) {
     };
   });
 
-  category._indexed = indexed;
-  return indexed;
+  // Keep the new shortcuts out of fuzzy matching. A near miss on a code
+  // should never be enough to win a point or reveal an unrelated answer.
+  const shortcuts = new Map();
+  const catalog = !category.isCustom && SHORTCUTS[category.id];
+  if (catalog) {
+    for (const entry of indexed) {
+      for (const alias of catalog[entry.canonical] || []) {
+        shortcuts.set(compactText(normalizeText(alias)), entry);
+      }
+    }
+  }
+  const index = { entries: indexed, shortcuts };
+  indexes.set(category, index);
+  return index;
 }
 
 function maxAllowedTypos(len) {
@@ -116,7 +143,12 @@ export function matchDictionaryAnswer(rawInput, category, usedIdsSet = new Set()
   const bare = stripArticles(norm);
   const compact = compactText(norm);
   const bareCompact = compactText(bare);
-  const entries = getIndexedEntries(category);
+  const { entries, shortcuts } = getCategoryIndex(category);
+  const shortcut = shortcuts.get(compact);
+  if (shortcut) {
+    const alreadyUsed = usedIdsSet.has(shortcut.id);
+    return { matched: !alreadyUsed, alreadyUsed, entry: shortcut, matchType: 'alias' };
+  }
 
   // 1. Exact match (canonical, alias, article-free, or compact)
   for (const entry of entries) {
@@ -226,7 +258,7 @@ export function matchDictionaryAnswer(rawInput, category, usedIdsSet = new Set()
  * - Smart prefix / fuzzy suggestion at >= 3 chars ("rainb" -> "Rainbow Six Siege")
  * Never leaks random answers on 1-2 non-alias letters.
  */
-export function getAutocompleteSuggestion(rawInput, category, usedIds = []) {
+export function getAutocompleteSuggestion(rawInput, category, usedIds = [], { aliasesOnly = false } = {}) {
   if (!category || category.mode === 'free') return null;
   const norm = normalizeText(rawInput);
   if (!norm) return null;
@@ -234,11 +266,17 @@ export function getAutocompleteSuggestion(rawInput, category, usedIds = []) {
   const usedSet = usedIds instanceof Set ? usedIds : new Set(usedIds);
   const bare = stripArticles(norm);
   const compact = compactText(norm);
-  const entries = getIndexedEntries(category);
+  const { entries, shortcuts } = getCategoryIndex(category);
+  const shortcut = shortcuts.get(compact);
+  if (shortcut) {
+    const { canonical, id, tier } = shortcut;
+    return { canonical, id, tier, alreadyUsed: usedSet.has(id), kind: 'alias' };
+  }
 
-  // 1. Exact alias or canonical match (works even for 1-3 char symbols/acronyms like "o", "au", "r6", "lol", "psg")
+  // The first form is the full answer. Explicit aliases stay available in every mode.
   for (const entry of entries) {
-    for (const f of entry.forms) {
+    for (const [index, f] of entry.forms.entries()) {
+      if (aliasesOnly && index === 0) continue;
       if (norm === f.norm || (compact.length >= 2 && compact === f.compact)) {
         return {
           canonical: entry.canonical,
@@ -252,7 +290,7 @@ export function getAutocompleteSuggestion(rawInput, category, usedIds = []) {
   }
 
   // Require at least 3 chars before showing prefix/fuzzy completions
-  if (compact.length < 3) return null;
+  if (aliasesOnly || compact.length < 3) return null;
 
   // 2. Prefix match (prefer unused answers first, shorter canonical names first)
   const prefixCandidates = [];

@@ -46,7 +46,7 @@ export const MEGA_BONUS_CATEGORIES = [
       'AK-47|1|ak47,kalashnikov,vandal', 'M4A1|1|m4,phantom', 'MP5|2|mitraglietta,smg,p90',
       'Desert Eagle|1|deagle,pistola', 'Revolver|2|magnum', 'Lanciarazzi|1|rpg,bazooka',
       'Lanciagranate|2', 'Minigun|2', 'Granata|1', 'Flashbang|2|granata accecante',
-      'Fumogena|2|smoke', 'Molotov|2', 'C4|2', 'Coltello|1|lama,karambit', 'Piccone|1',
+      'Fumogena|2|smoke', 'Molotov|2', 'C4|2', 'Coltello|1|karambit', 'Piccone|1',
       'Pozione scudo|1|scudino,scudone,slurp', 'Medikit|1', 'Bende|1', 'Chug Jug|2',
       'Bus della battaglia|1|battle bus', 'Lama|1|loot llama', 'Deltaplano|1|glider',
       'Pinnacoli Pendenti|1|tilted towers', 'Parco Pacifico|2|pleasant park',

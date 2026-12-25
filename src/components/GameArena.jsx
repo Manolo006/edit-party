@@ -7,6 +7,8 @@ import {
 } from '../shared/categories.js';
 import { getAutocompleteSuggestion } from '../shared/validator.js';
 import { FilmReelSVG, ReelLivesBadges } from './FilmReelSVG.jsx';
+import { TurnClock } from './TurnClock.jsx';
+import { QuestionReveal } from './QuestionReveal.jsx';
 import { PlayerAvatar } from './PlayerAvatar.jsx';
 import { soundFX } from '../utils/soundFX.js';
 
@@ -33,7 +35,7 @@ export function GameArena({ room, onSend }) {
   const seenFeedIdsRef = useRef(new Set());
   const wasMyTurnRef = useRef(false);
   const lastCategoryKeyRef = useRef('');
-  const typingThrottleRef = useRef(0);
+
 
   const updateDraft = (val) => {
     draftRef.current = val;
@@ -90,7 +92,7 @@ export function GameArena({ room, onSend }) {
   // Clear the input box immediately whenever the question/category changes (or on reel explosion before next category!)
   useEffect(() => {
     if (!activeTable || !isMyTable) return;
-    if (activeTable.status === 'reel_burned') {
+    if (activeTable.status === 'reel_burned' || activeTable.status === 'countdown') {
       if (draftRef.current) updateDraft('');
       return;
     }
@@ -223,24 +225,22 @@ export function GameArena({ room, onSend }) {
   // Live Autocomplete / Alias Expansion suggestion (uses the single unified draftText)
   const suggestion = useMemo(() => {
     if (!draftText.trim() || !fullCategory) return null;
-    return getAutocompleteSuggestion(draftText, fullCategory, activeTable?.usedAnswerIds || []);
-  }, [draftText, fullCategory, activeTable?.usedAnswerIds]);
+    return getAutocompleteSuggestion(draftText, fullCategory, activeTable?.usedAnswerIds, {
+      aliasesOnly: room.settings.suggestions === false,
+    });
+  }, [room.settings.suggestions, draftText, fullCategory, activeTable?.usedAnswerIds]);
 
   const handleTypingChange = (val) => {
     updateDraft(val);
     if (isMyTurn) {
-      const now = Date.now();
-      if (now - typingThrottleRef.current > 50) {
-        typingThrottleRef.current = now;
-        onSend({ type: 'game:typing', text: val });
-      }
+      onSend({ type: 'game:typing', text: val });
     }
   };
 
   const submitFinalValue = (valueToSend) => {
     const clean = String(valueToSend || '').trim();
     if (!clean || !isMyTurn) return;
-    onSend({ type: 'game:submit', text: clean });
+    onSend({ type: 'game:submit', text: clean, turnId: activeTable.turnId });
     updateDraft('');
   };
 
@@ -259,7 +259,7 @@ export function GameArena({ room, onSend }) {
   };
 
   const handleKeyDown = (e) => {
-    if (e.key === 'Tab' && suggestion && !suggestion.alreadyUsed) {
+    if (e.key === 'Tab' && !e.shiftKey && suggestion && draftText !== suggestion.canonical && !suggestion.alreadyUsed) {
       e.preventDefault();
       handleTypingChange(suggestion.canonical);
     }
@@ -408,8 +408,9 @@ export function GameArena({ room, onSend }) {
         </div>
       )}
 
-      {/* Compact Cinema Clapperboard Category Header */}
-      <div className="cine-panel">
+      {activeTable.status === 'countdown' &&
+        <QuestionReveal key={activeTable.countdownEndsAt} table={activeTable} players={room.players} meId={room.meId} />}
+      <div className="cine-panel question-header" data-turn={isMyTurn}>
         <div className="clapper-stripes" style={{ height: 9 }} />
         <div style={{ padding: '8px 14px', textAlign: 'center' }}>
           <div
@@ -433,7 +434,7 @@ export function GameArena({ room, onSend }) {
             style={{
               margin: '2px 0 1px',
               fontFamily: 'var(--font-display)',
-              fontSize: 'clamp(1.15rem, 3.6vw, 1.55rem)',
+              fontSize: 'clamp(1.32rem, 4vw, 1.85rem)',
               color: '#fff',
             }}
           >
@@ -446,6 +447,7 @@ export function GameArena({ room, onSend }) {
           )}
         </div>
 
+        <TurnClock table={activeTable} players={room.players} myTurn={isMyTurn} />
         {canContest && (
           <div
             style={{
@@ -463,7 +465,7 @@ export function GameArena({ room, onSend }) {
             </span>
             <button
               type="button"
-              onClick={() => onSend({ type: 'game:contest' })}
+              onClick={() => onSend({ type: 'game:contest', clipId: contestClip.clipId })}
               className="btn-cine btn-cine-amber btn-cine-sm"
             >
               <Scissors size={13} /> CONTESTA! ({contestClip.votes.length}/{contestClip.neededVotes})
@@ -552,6 +554,7 @@ export function GameArena({ room, onSend }) {
               key={p.id}
               className={`arena-player-slot ${isHolder ? 'slot-active' : ''}`}
               style={{ left: `${xPct}%`, top: `${yPct}%` }}
+              data-side={xPct < 28 ? 'left' : xPct > 72 ? 'right' : 'center'}
             >
               {/* FLOATING TEXT / ATTEMPTS / TYPING BUBBLE RIGHT ABOVE PLAYER AVATAR */}
               <div className="player-bubble-anchor">
@@ -624,7 +627,7 @@ export function GameArena({ room, onSend }) {
               </div>
 
               {/* Illustrated Cinema Avatar */}
-              <PlayerAvatar
+              <PlayerAvatar avatarId={p.avatarId} pin={p.pin}
                 name={p.name}
                 color={p.color}
                 isBot={p.isBot}
@@ -697,11 +700,11 @@ export function GameArena({ room, onSend }) {
             flexShrink: 0,
           }}
         >
-          GIÀ DETTE ({activeTable.usedAnswersList.length}):
+          GIÀ DETTE ({activeTable.usedAnswerIds.length}):
         </span>
         {activeTable.usedAnswersList.length === 0 ? (
           <span style={{ color: 'var(--text-muted)', fontStyle: 'italic' }}>
-            Nessuna risposta ancora data in questa categoria
+            Nessuna risposta per ora
           </span>
         ) : (
           activeTable.usedAnswersList.map((ans) => (
@@ -759,7 +762,7 @@ export function GameArena({ room, onSend }) {
                       inputRef.current?.focus();
                     }
                   }}
-                  className="btn-cine btn-cine-sm"
+                  className="btn-cine btn-cine-sm suggestion-chip"
                   style={{
                     background: 'rgba(17, 19, 24, 0.96)',
                     borderColor: 'var(--cine-cyan)',
@@ -799,6 +802,9 @@ export function GameArena({ room, onSend }) {
           >
             <input
               ref={inputRef}
+              aria-label="Risposta"
+              maxLength={60}
+              enterKeyHint="send"
               type="text"
               className="cine-input"
               value={draftText}
@@ -809,8 +815,8 @@ export function GameArena({ room, onSend }) {
               spellCheck={false}
               placeholder={
                 isMyTurn
-                  ? '🎬 SCRIVI ORA (es. risposta o sigla tipo r6, lol)...'
-                  : '💭 Prepara già la risposta per questa domanda...'
+                  ? 'Scrivi la risposta…'
+                  : 'Prepara la risposta…'
               }
               style={{
                 border: 'none',
